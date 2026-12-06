@@ -118,6 +118,7 @@ function App() {
     return leadersRaw.filter(l => !(isPh(l) && realEmails.has((l.placeholderFor || l.email || '').toLowerCase())));
   }, [leadersRaw]);
   const [currentWeek, setCurrentWeek] = useState(1);
+  const [liveNflWeek, setLiveNflWeek] = useState(null);
   const [view, setView] = useState(() => new Date() < SEASON_KICKOFF ? 'kickoff' : 'dashboard');
 
   const [picks, setPicks] = useState({});
@@ -132,7 +133,7 @@ function App() {
   const [databaseWinners, setDatabaseWinners] = useState({});
   const [picksVisible, setPicksVisible] = useState(false);
   const [powerScores, setPowerScores] = useState({});   // ⚡ finalized odds-weighted scores per week (config)
-  const [pastResults, setPastResults] = useState({});   // 🛡️ { week: { winners:[], ties:[] } } for Survivor eliminations
+  const [pastResults, setPastResults] = useState({});   // 🛡️ { week: { winners:[], ties:[], losers:[], allDone:bool } } for Survivor
 
   const [newEmailInput, setNewEmailInput] = useState("");
   const [newNicknameInput, setNewNicknameInput] = useState("");
@@ -166,12 +167,16 @@ function App() {
   const [cloudBusy, setCloudBusy] = useState(false);
 
   const lineCacheRef = useRef({}); // gameId -> pre-game line, kept after ESPN's scoreboard drops it
+  const liveWeekInitRef = useRef(false); // only snap currentWeek to liveNflWeek once on initial load
+  const liveWeekGamesRef = useRef({}); // week -> processedGames cache so Season Standings keep live week pts
   const legacyPhonesRef = useRef(null); // phones found in config/settings (pre-migration)
   const fetchedWeeksRef = useRef(new Set()); // past weeks already fetched for Survivor results
 
-  // 🔊 Audio Logic (Shuffle Bag)
-  const introRef = useRef(new Audio('/intro.mp3'));
-  const selectSoundRef = useRef(new Audio('/teamselect.mp3')); // plays on regular pick clicks
+  // 🔊 Audio Logic (Shuffle Bag — lazy refs so Audio isn't allocated on every render)
+  const introRef = useRef(null);
+  const selectSoundRef = useRef(null); // plays on regular pick clicks
+  const getIntroAudio = () => introRef.current || (introRef.current = new Audio('/intro.mp3'));
+  const getSelectAudio = () => selectSoundRef.current || (selectSoundRef.current = new Audio('/teamselect.mp3'));
   const funnySounds = useMemo(() => FUNNY_SOUND_FILES.map(file => new Audio(file)), []);
   const soundQueueRef = useRef([]);
   const musicPlayedRef = useRef(false);
@@ -227,7 +232,7 @@ function App() {
       setIsAdmin(isAdminEmail(email) || isDynamicAdmin);
       if (!musicPlayedRef.current) {
         musicPlayedRef.current = true;
-        try { introRef.current.volume = 0.5; introRef.current.play().catch(() => {}); } catch { /* autoplay blocked */ }
+        try { const a = getIntroAudio(); a.volume = 0.5; a.play().catch(() => {}); } catch { /* autoplay blocked */ }
       }
     }, (err) => {
       console.error("Config load failed", err);
@@ -329,30 +334,38 @@ function App() {
     return () => unsubscribe();
   }, [allowed, isAdmin]);
 
-  // --- 4b. Past weeks' winners (fetched once per week, for Survivor eliminations) ---
+  // --- 4b. Past weeks' winners (fetched once per completed week, for Survivor eliminations) ---
   useEffect(() => {
     if (!allowed && !PREVIEW) return;
     let cancelled = false;
+    const upper = liveNflWeek ? Math.min(currentWeek, liveNflWeek) : currentWeek;
     const load = async () => {
-      for (let w = 1; w < currentWeek; w++) {
+      for (let w = 1; w < upper; w++) {
         if (fetchedWeeksRef.current.has(w)) continue;
         fetchedWeeksRef.current.add(w);
         try {
           const data = await espnJson(`scoreboard?week=${w}&seasontype=2&dates=${SEASON}`);
-          const winners = [], ties = [];
-          (data.events || []).forEach(g => {
+          const events = data.events || [];
+          const allDone = events.length > 0 && events.every(g => g.status?.type?.state === 'post');
+          const winners = [], ties = [], losers = [];
+          events.forEach(g => {
             const comp = g.competitions?.[0]?.competitors || [];
             const win = comp.find(c => c.winner === true);
-            if (win) winners.push(win.team.abbreviation);
-            else if (g.status?.type?.state === 'post') comp.forEach(c => ties.push(c.team.abbreviation));
+            if (win) {
+              winners.push(win.team.abbreviation);
+              comp.forEach(c => { if (c.team.abbreviation !== win.team.abbreviation) losers.push(c.team.abbreviation); });
+            } else if (g.status?.type?.state === 'post') {
+              comp.forEach(c => ties.push(c.team.abbreviation));
+            }
           });
-          if (!cancelled) setPastResults(prev => ({ ...prev, [w]: { winners, ties } }));
+          if (!allDone) fetchedWeeksRef.current.delete(w); // re-fetch later if week wasn't fully final yet
+          if (!cancelled) setPastResults(prev => ({ ...prev, [w]: { winners, ties, losers, allDone } }));
         } catch { fetchedWeeksRef.current.delete(w); /* retry next time */ }
       }
     };
     load();
     return () => { cancelled = true; };
-  }, [allowed, currentWeek]);
+  }, [allowed, currentWeek, liveNflWeek]);
 
   // --- 5. Auto-detect the current NFL week on load ---
   useEffect(() => {
@@ -360,7 +373,14 @@ function App() {
     const detectWeek = async (attempt = 0) => {
       try {
         const data = await espnJson('scoreboard');
-        if (data?.season?.type === 2 && data?.week?.number) setCurrentWeek(Number(data.week.number));
+        if (data?.season?.type === 2 && data?.week?.number) {
+          const w = Number(data.week.number);
+          setLiveNflWeek(w);
+          if (!liveWeekInitRef.current) {
+            liveWeekInitRef.current = true;
+            setCurrentWeek(w);
+          }
+        }
       } catch {
         if (attempt < 2) retryTimer = setTimeout(() => detectWeek(attempt + 1), 2500);
       }
@@ -376,6 +396,12 @@ function App() {
     setTiebreaker("");
     prevWinnersRef.current = {}; // don't fire confetti/shake across week switches
     setRowFx({});
+    if (adminTargetUser) {
+      const fresh = leaders.find(l => l.userId === adminTargetUser.userId) || adminTargetUser;
+      setAdminTargetPicks(fresh[`week${currentWeek}`] || {});
+      setAdminTargetTiebreaker(getTiebreakerFor(fresh, currentWeek) || "");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentWeek]);
 
   // --- 6b. 🎉 Confetti / 😖 shake when a game flips to final (from the live ESPN poll) ---
@@ -419,7 +445,7 @@ function App() {
       }
       prevTops.set(uid, top);
     });
-  }); // intentionally no deps: re-measure after every render
+  }, [leaders, weekScores, powerScores, currentWeek, view]);
 
   // --- 7. Hydrate my submitted picks from the live data ---
   useEffect(() => {
@@ -466,6 +492,7 @@ function App() {
             if (odds && pre) lineCacheRef.current[g.id] = odds;
             return { ...g, winner, oddsString: odds, pregameLine: (pre ? odds : lineCacheRef.current[g.id]) || odds || "" };
         }).sort((a, b) => new Date(a.date || 0) - new Date(b.date || 0)); // kickoff order: TNF → Sunday → MNF
+        liveWeekGamesRef.current[currentWeek] = processedGames;
         setGames(processedGames);
         setGamesError(null);
 
@@ -479,7 +506,9 @@ function App() {
               lineCacheRef.current[g.id] = d.pickcenter?.[0]?.details || "";
             } catch { /* try again on the next poll */ }
           }));
-          setGames(gs => gs.map(g => g.pregameLine ? g : { ...g, pregameLine: lineCacheRef.current[g.id] || "" }));
+          const withLines = processedGames.map(g => g.pregameLine ? g : { ...g, pregameLine: lineCacheRef.current[g.id] || "" });
+          liveWeekGamesRef.current[currentWeek] = withLines;
+          setGames(withLines);
         }
 
         try {
@@ -555,13 +584,21 @@ function App() {
     return streak;
   };
 
-  // 👑 Season total: correct picks from finalized weeks + the live current week.
+  // 👑 Season total: correct picks from finalized weeks + any live/unfinalized weeks loaded.
   const getSeasonCorrectTotal = (player) => {
+    const scoredWeeks = new Set(Object.keys(weekScores).map(Number));
     let correct = 0;
-    Object.entries(weekScores).forEach(([w, map]) => {
-      if (Number(w) !== currentWeek) correct += (map && map[player.userId]) || 0;
+    scoredWeeks.forEach(w => {
+      correct += (weekScores[w] && weekScores[w][player.userId]) || 0;
     });
-    return correct + getCorrectCountForPlayer(player);
+    const cached = { ...liveWeekGamesRef.current, ...(games.length ? { [currentWeek]: games } : {}) };
+    Object.entries(cached).forEach(([wStr, wGames]) => {
+      const w = Number(wStr);
+      if (scoredWeeks.has(w)) return;
+      const wp = player[`week${w}`] || {};
+      wGames.forEach(g => { if (g.winner && wp[g.id] === g.winner) correct++; });
+    });
+    return correct;
   };
   // Season Championship is opt-in: only players who bought in (season_paid) compete
   const getSeasonPotPlayers = () => leaders.filter(l => l.season_paid === true);
@@ -577,7 +614,7 @@ function App() {
 
   // Each team's own line from the game odds, e.g. "LAC -11.5" → LAC "-11.5", ARI "+11.5"
   const getTeamSpread = (game, abbr) => {
-    const match = (game.oddsString || "").match(/([A-Z]{2,3})\s*-(\d+\.?\d*)/);
+    const match = (game.pregameLine || game.oddsString || "").match(/([A-Z]{2,3})\s*-(\d+\.?\d*)/);
     if (!match) return null;
     const [, fav, num] = match;
     return abbr === fav ? `-${num}` : `+${num}`;
@@ -613,27 +650,40 @@ function App() {
   };
 
   // 🛡️ SURVIVOR POOL
-  const findGameForTeam = (abbr) => games.find(g => (g.competitions?.[0]?.competitors || []).some(c => c.team.abbreviation === abbr));
+  const findGameForTeam = (abbr, list = games) => list.find(g => (g.competitions?.[0]?.competitors || []).some(c => c.team.abbreviation === abbr));
   const getSurvivorPlayers = () => leaders.filter(l => l.survivor_optIn === true);
   const getSurvivorState = (player) => {
-    if (!player || player.survivor_optIn !== true) return { joined: false, alive: false, teamsUsed: [], eliminatedWeek: null, currentPick: null };
+    if (!player || player.survivor_optIn !== true) return { joined: false, alive: false, teamsUsed: [], usedElsewhere: [], eliminatedWeek: null, currentPick: null };
     const teamsUsed = [];
+    const usedElsewhere = [];
+    for (let w = 1; w <= 18; w++) {
+      const p = player[`survivor_week${w}`];
+      if (!p) continue;
+      if (w <= currentWeek) teamsUsed.push(p);
+      if (w !== currentWeek) usedElsewhere.push(p);
+    }
+    const checkUpTo = liveNflWeek ? Math.min(currentWeek, liveNflWeek) : currentWeek;
     let alive = true, eliminatedWeek = null;
-    for (let w = 1; w <= currentWeek; w++) {
+    for (let w = 1; w <= checkUpTo; w++) {
       const pick = player[`survivor_week${w}`];
-      if (pick) teamsUsed.push(pick);
-      if (w < currentWeek) {
-        if (!pick) { alive = false; eliminatedWeek = w; break; } // missed a week = out
+      const isPastWeek = liveNflWeek ? w < liveNflWeek : w < currentWeek;
+      if (isPastWeek) {
+        if (!pick) { alive = false; eliminatedWeek = w; break; } // missed a completed week = out
         const results = pastResults[w];
         if (!results) continue; // results still loading — assume alive for now
-        if (!results.winners.includes(pick) && !results.ties.includes(pick)) { alive = false; eliminatedWeek = w; break; }
-      } else if (pick) {
-        const g = findGameForTeam(pick);
-        if (g && g.winner && g.winner !== pick) { alive = false; eliminatedWeek = w; } // lost live this week
-        // win, tie, or still playing → alive
+        if (results.losers?.includes(pick)) { alive = false; eliminatedWeek = w; break; }
+        if (results.allDone && !results.winners.includes(pick) && !results.ties.includes(pick)) { alive = false; eliminatedWeek = w; break; }
+      } else {
+        const wGames = (w === currentWeek ? games : liveWeekGamesRef.current[w]) || [];
+        if (!pick) {
+          if (wGames.length > 0 && wGames.every(g => isGameLocked(g))) { alive = false; eliminatedWeek = w; break; }
+        } else {
+          const g = findGameForTeam(pick, wGames);
+          if (g && g.winner && g.winner !== pick) { alive = false; eliminatedWeek = w; break; } // lost live
+        }
       }
     }
-    return { joined: true, alive, eliminatedWeek, teamsUsed, currentPick: player[`survivor_week${currentWeek}`] || null };
+    return { joined: true, alive, eliminatedWeek, teamsUsed, usedElsewhere, currentPick: player[`survivor_week${currentWeek}`] || null };
   };
 
   // Monday Night game = latest kickoff of the week; total only counts once it's final
@@ -672,7 +722,7 @@ function App() {
     const me = comp.find(c => c.team.abbreviation === abbr);
     const opp = comp.find(c => c.team.abbreviation !== abbr);
     if (!me || !opp) return 0.5;
-    const spread = getLineFor(game, abbr);
+    const spread = getLineFor(game, abbr, game.pregameLine || game.oddsString);
     if (state !== 'in') return normCdf(spread / NFL_SIGMA);
     const margin = (parseInt(me.score, 10) || 0) - (parseInt(opp.score, 10) || 0);
     const period = game.status?.period || 1;
@@ -682,13 +732,12 @@ function App() {
     return normCdf((margin + spread * frac) / (NFL_SIGMA * Math.sqrt(frac)));
   };
 
-  // A winner is only declared when it's real: admin-finalized, all games final,
-  // or mathematically clinched — never from a rounded 100% probability.
-  const getDeclaredWinner = () => {
-      if (!games.length || !leaders.length) return null;
-      if (databaseWinners[currentWeek]) return { userName: databaseWinners[currentWeek], userId: 'db' };
+  // Pure calculation of the week's winner from entrants who submitted picks.
+  const calculateWeekWinner = () => {
+      const entrants = getWeekEntrants();
+      if (!games.length || !entrants.length) return null;
 
-      const scored = leaders.map(p => ({ p, correct: getCorrectCountForPlayer(p) }));
+      const scored = entrants.map(p => ({ p, correct: getCorrectCountForPlayer(p) }));
       // A tie is final with no winner — count by game state, or a tied week never ends
       const remaining = games.filter(g => g.status?.type?.state !== 'post').length;
       const top = Math.max(...scored.map(s => s.correct));
@@ -715,6 +764,21 @@ function App() {
           if (top > secondBest + remaining) return contenders[0].p;
       }
       return null;
+  };
+
+  // A winner is only declared when it's real: admin-finalized, all games final,
+  // or mathematically clinched — never from a rounded 100% probability.
+  const getDeclaredWinner = () => {
+      const savedName = databaseWinners[currentWeek];
+      if (savedName) {
+          const target = String(savedName).toLowerCase().trim();
+          const matched = leaders.find(l =>
+              getDisplayName(l).toLowerCase().trim() === target ||
+              (l.userName || '').toLowerCase().trim() === target
+          );
+          return matched || { userName: savedName, userId: 'db' };
+      }
+      return calculateWeekWinner();
   };
 
   const getSimilarSelections = () => {
@@ -916,7 +980,7 @@ function App() {
       const playedKey = `pep_teamselect_${SEASON}_w${currentWeek}`;
       try {
         if (!localStorage.getItem(playedKey)) {
-          const s = selectSoundRef.current;
+          const s = getSelectAudio();
           s.currentTime = 0;
           s.volume = 0.6;
           s.play().catch(() => {});
@@ -972,8 +1036,7 @@ function App() {
       const curGame = findGameForTeam(state.currentPick);
       if (curGame && isGameLocked(curGame)) { alert("Your pick is locked — that team's game already started."); return; }
     }
-    const usedBefore = state.teamsUsed.filter(t => t !== state.currentPick);
-    if (usedBefore.includes(abbr)) { alert(`You already used ${abbr} this season.`); return; }
+    if (state.usedElsewhere.includes(abbr)) { alert(`You already used ${abbr} this season.`); return; }
     if (!window.confirm(`Use ${abbr} for Week ${currentWeek}? You won't be able to pick them again this season.`)) return;
     try {
       if (!game.date) { alert("Can't lock this game's kickoff time — try again in a minute."); return; }
@@ -1137,20 +1200,30 @@ function App() {
     try { await deleteDoc(doc(db, PICKS_COLLECTION, ph.userId)); }
     catch (e) { console.error(e); alert("Error: " + e.message); }
   };
-  // Carry roster/payment flags from a placeholder onto the real account (real's own values win), then drop the placeholder
-  const ROSTER_FLAG_KEYS = ['confirmed', 'prepaid_weekly', 'season_paid', 'survivor_paid', 'survivor_optIn',
-    ...Array.from({ length: 18 }, (_, i) => `paid_week${i + 1}`)];
+  // Carry roster/payment flags + any admin-entered picks from a placeholder onto the real account (real's own values win), then drop the placeholder
+  const ROSTER_MERGE_KEYS = [
+    'confirmed', 'prepaid_weekly', 'season_paid', 'survivor_paid', 'survivor_optIn',
+    ...Array.from({ length: 18 }, (_, i) => [
+      `paid_week${i + 1}`,
+      `week${i + 1}`, `tiebreaker_week${i + 1}`, `week${i + 1}_submittedAt`, `week${i + 1}_enteredBy`,
+      `survivor_week${i + 1}`, `survivor_week${i + 1}_pickedAt`, `survivor_week${i + 1}_lockAt`
+    ]).flat()
+  ];
   const mergePlaceholderInto = async (ph, real) => {
-    const flags = {};
-    ROSTER_FLAG_KEYS.forEach(k => { if (ph[k] !== undefined && real[k] === undefined) flags[k] = ph[k]; });
-    if (Object.keys(flags).length) await updateDoc(doc(db, PICKS_COLLECTION, real.userId), flags);
+    const patch = {};
+    ROSTER_MERGE_KEYS.forEach(k => {
+      const rv = real[k];
+      const realHas = rv !== undefined && !(typeof rv === 'object' && rv !== null && !(rv instanceof Timestamp) && Object.keys(rv).length === 0);
+      if (ph[k] !== undefined && !realHas) patch[k] = ph[k];
+    });
+    if (Object.keys(patch).length) await updateDoc(doc(db, PICKS_COLLECTION, real.userId), patch);
     await deleteDoc(doc(db, PICKS_COLLECTION, ph.userId));
   };
   const mergePlaceholder = async (email) => {
     const ph = findPlaceholderByEmail(email);
     const real = findRealPlayerByEmail(email);
     if (!ph || !real) return;
-    if (!window.confirm(`Move ${getDisplayName(real)}'s roster flags from the placeholder onto their real account and remove the placeholder?`)) return;
+    if (!window.confirm(`Move ${getDisplayName(real)}'s roster flags and picks from the placeholder onto their real account and remove the placeholder?`)) return;
     try { await mergePlaceholderInto(ph, real); }
     catch (e) { console.error(e); alert("Error: " + e.message); }
   };
@@ -1229,7 +1302,7 @@ function App() {
      } catch (e) { console.error(e); alert("Error: " + e.message); }
   };
   const finalizeWeekWinner = async () => {
-      const winner = getDeclaredWinner();
+      const winner = calculateWeekWinner() || getDeclaredWinner();
       if (!winner) { alert("No winner calculated yet."); return; }
       const name = getDisplayName(winner);
       if (!window.confirm(`Declare ${name} as Week ${currentWeek} Winner?`)) return;
@@ -1273,14 +1346,17 @@ function App() {
     } catch (e) { console.error(e); alert("Error: " + e.message); }
   };
   const togglePicksVisibility = async () => {
-    await updateDoc(doc(db, "config", "settings"), { picksVisible: !picksVisible });
+    try { await updateDoc(doc(db, "config", "settings"), { picksVisible: !picksVisible }); }
+    catch (e) { console.error(e); alert("Error: " + e.message); }
   };
   const resetPicks = async (userId) => {
     if (!window.confirm("Reset this player's picks for the week?")) return;
-    await updateDoc(doc(db, PICKS_COLLECTION, userId), {
-      [`week${currentWeek}`]: deleteField(),
-      [`tiebreaker_week${currentWeek}`]: deleteField()
-    });
+    try {
+      await updateDoc(doc(db, PICKS_COLLECTION, userId), {
+        [`week${currentWeek}`]: deleteField(),
+        [`tiebreaker_week${currentWeek}`]: deleteField()
+      });
+    } catch (e) { console.error(e); alert("Error: " + e.message); }
   };
 
   // --- RENDER HELPERS ---
@@ -1290,7 +1366,7 @@ function App() {
           const home = game.competitions[0].competitors.find(c => c.homeAway === 'home');
           const away = game.competitions[0].competitors.find(c => c.homeAway === 'away');
           if (!home || !away) return null;
-          const odds = game.oddsString || "";
+          const odds = game.pregameLine || game.oddsString || "";
           const myPick = targetPicks[game.id];
           const locked = !adminMode && (hasSubmitted || isGameLocked(game));
           const pickTeam = (abbr) => selectTeam(game, abbr, targetPicks, setTargetPicks, adminMode);
@@ -1821,7 +1897,7 @@ function App() {
               const myState = getSurvivorState(me);
               const pool = getSurvivorPlayers();
               const aliveCount = pool.filter(p => getSurvivorState(p).alive).length;
-              const usedBefore = myState.teamsUsed.filter(t => t !== myState.currentPick);
+              const usedBefore = myState.usedElsewhere;
               const myPickGame = myState.currentPick ? findGameForTeam(myState.currentPick) : null;
               const myPickLocked = myPickGame ? isGameLocked(myPickGame) : false;
               const canPick = myState.joined && myState.alive && !myPickLocked;
@@ -1878,7 +1954,7 @@ function App() {
                             <div key={game.id} className={`game-card ${locked ? 'locked' : ''}`}>
                               <div className="game-card-top">
                                 <span>{locked ? '🔒 ' : ''}{game.status.type.shortDetail}</span>
-                                <span className="odds">{game.oddsString || ""}</span>
+                                <span className="odds">{game.pregameLine || game.oddsString || ""}</span>
                               </div>
                               <div className="game-card-teams">
                                 {tile(away)}
@@ -2101,10 +2177,11 @@ function App() {
                             <button onClick={() => toggleSeasonPaid(player.userId, player.season_paid === true)} className="cell-chip" style={{ cursor: 'pointer', border: 'none', background: player.season_paid === true ? 'var(--gold-dim)' : 'rgba(255,255,255,0.05)', color: player.season_paid === true ? 'var(--gold)' : 'var(--muted)' }}>{player.season_paid === true ? '$' : '–'}</button>
                           </td>
                           {[...Array(18)].map((_, i) => i + 1).map(w => {
+                            const isPrepaid = player.prepaid_weekly === true;
                             const isPaid = isWeekPaid(player, w);
                             return (
                               <td key={w}>
-                                <button onClick={() => toggleWeekPayment(player.userId, w, isPaid)} className={`cell-chip ${isPaid ? 'cell-correct' : 'cell-hidden'}`} style={{ cursor: 'pointer', border: 'none', background: isPaid ? 'var(--accent-dim)' : 'rgba(255,255,255,0.05)' }}>{isPaid ? '$' : '–'}</button>
+                                <button disabled={isPrepaid} title={isPrepaid ? 'Covered by season weekly prepay (toggle on Players tab)' : undefined} onClick={isPrepaid ? undefined : () => toggleWeekPayment(player.userId, w, player[`paid_week${w}`] === true)} className={`cell-chip ${isPaid ? 'cell-correct' : 'cell-hidden'}`} style={{ cursor: isPrepaid ? 'default' : 'pointer', border: 'none', background: isPaid ? 'var(--accent-dim)' : 'rgba(255,255,255,0.05)' }}>{isPaid ? '$' : '–'}</button>
                               </td>
                             )
                           })}
