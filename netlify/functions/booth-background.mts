@@ -2,7 +2,7 @@
 // Background function: up to 15 minutes, so a slow model call can't time out.
 import Anthropic from "@anthropic-ai/sdk";
 import type { Context } from "@netlify/functions";
-import { boothStore, isMember, bearer, readBoothRequest, boothKeys, SYSTEM_PROMPT } from "../lib/booth.mts";
+import { boothStore, isMember, bearer, readBoothRequest, boothKeys, SYSTEM_PROMPT, MAX_PER_WEEK } from "../lib/booth.mts";
 
 export default async (req: Request, _context: Context) => {
   const parsed = await readBoothRequest(req);
@@ -14,6 +14,19 @@ export default async (req: Request, _context: Context) => {
 
   const store = boothStore();
   const keys = await boothKeys(parsed);
+  if (await store.get(keys.result, { type: "json" })) return;
+
+  // Enforce MAX_PER_WEEK even if someone posts directly to booth-background instead of /api/booth.
+  const started = await store.get(keys.pending, { type: "json" });
+  const count = ((await store.get(keys.count, { type: "json" })) as number | null) ?? 0;
+  if (!started) {
+    if (count >= MAX_PER_WEEK) return;
+    await store.setJSON(keys.count, count + 1);
+    await store.setJSON(keys.pending, { at: Date.now() });
+  } else if (count > MAX_PER_WEEK) {
+    return;
+  }
+
   const client = new Anthropic({ apiKey });
   try {
     const msg = await client.beta.messages.create({
