@@ -3,3 +3,7 @@
 # popup/redirect sign-in when authDomain is a different site).
 /__/auth/*  https://nfl-pick-em-2025.firebaseapp.com/__/auth/:splat  200
 /__/firebase/*  https://nfl-pick-em-2025.firebaseapp.com/__/firebase/:splat  200
+
+# Proxy ESPN's public NFL API same-origin so browser tracker shields / adblockers
+# can't silently block game schedules, live scores, or pick grids.
+/api/espn/*  https://site.api.espn.com/apis/site/v2/sports/football/nfl/:splat  200

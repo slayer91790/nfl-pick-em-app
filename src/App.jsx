@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { signInWithGoogle, completeRedirectSignIn, db, auth } from './firebase';
 import { getGameSlot, analyzeWeek, rangeLabel } from './recap';
-import { doc, setDoc, collection, updateDoc, deleteField, deleteDoc, getDoc, getDocs, arrayUnion, arrayRemove, writeBatch, onSnapshot, serverTimestamp } from 'firebase/firestore';
+import { doc, setDoc, collection, updateDoc, deleteField, deleteDoc, getDoc, getDocs, arrayUnion, arrayRemove, writeBatch, onSnapshot, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 
 // --- SEASON CONFIGURATION ---
@@ -48,6 +48,32 @@ const FUNNY_SOUND_FILES = ['/funny.mp3', '/ack.mp3', '/huh.mp3', '/fart.mp3', '/
 
 const isAdminEmail = (email) => !!email && ADMIN_EMAILS.some(e => e.toLowerCase() === email.toLowerCase());
 const sanitizeEmail = (email) => email ? email.replace(/\./g, '_') : "";
+
+// 🌐 Same-origin ESPN fetch (via Netlify _redirects / Vite proxy) with direct fallback,
+// so adblockers & tracker shields blocking site.api.espn.com don't blank out the games.
+const espnJson = async (path) => {
+  try {
+    const res = await fetch(`/api/espn/${path}`);
+    if (res.ok && (res.headers.get('content-type') || '').includes('json')) return await res.json();
+  } catch { /* fall back to direct ESPN URL */ }
+  const direct = await fetch(`https://site.api.espn.com/apis/site/v2/sports/football/nfl/${path}`);
+  if (!direct.ok) throw new Error(`ESPN HTTP ${direct.status}`);
+  return await direct.json();
+};
+
+// Rehydrate serialized Firestore Timestamps when restoring a JSON backup so
+// server-side rules (like survivor_week*_lockAt comparisons) keep working.
+const reviveTimestamps = (val) => {
+  if (!val || typeof val !== 'object') return val;
+  if (Array.isArray(val)) return val.map(reviveTimestamps);
+  if (val.type === 'firestore/timestamp/1.0' && typeof val.seconds === 'number') {
+    return new Timestamp(val.seconds, val.nanoseconds || 0);
+  }
+  if (typeof val.seconds === 'number' && typeof val.nanoseconds === 'number' && Object.keys(val).length === 2) {
+    return new Timestamp(val.seconds, val.nanoseconds);
+  }
+  return Object.fromEntries(Object.entries(val).map(([k, v]) => [k, reviveTimestamps(v)]));
+};
 
 // 🕐 Broadcast window badge: TNF / Sun AM / Sun PM / SNF / MNF
 const SlotChip = ({ game, block = false }) => {
@@ -131,6 +157,13 @@ function App() {
   const [weekScores, setWeekScores] = useState({}); // config: finalized correct-counts per week (feeds XP)
   const standingRowRefs = useRef(new Map());      // 🏁 FLIP rank-swap animation on the standings
   const prevRowTopsRef = useRef(new Map());
+
+  const [gamesError, setGamesError] = useState(null);
+  const [picksError, setPicksError] = useState(null);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [cloudBackups, setCloudBackups] = useState([]);
+  const [cloudCronConfigured, setCloudCronConfigured] = useState(null);
+  const [cloudBusy, setCloudBusy] = useState(false);
 
   const lineCacheRef = useRef({}); // gameId -> pre-game line, kept after ESPN's scoreboard drops it
   const legacyPhonesRef = useRef(null); // phones found in config/settings (pre-migration)
@@ -220,14 +253,27 @@ function App() {
     try { localStorage.setItem(INTRO_SEEN_KEY, '1'); } catch { /* storage unavailable */ }
   };
 
-  // --- 3. Picks collection (live — replaces polling + page reloads) ---
+  // --- 3. Picks collection (live — with one-shot getDocs fallback if WebChannel streaming is blocked) ---
   useEffect(() => {
     if (!allowed || PREVIEW) { if (!PREVIEW) setLeadersRaw([]); return; }
+    let cancelled = false;
     const unsubscribe = onSnapshot(collection(db, PICKS_COLLECTION), (snap) => {
+      setPicksError(null);
       setLeadersRaw(snap.docs.map(d => d.data()));
-    }, (err) => console.error("Picks listener failed", err));
-    return () => unsubscribe();
-  }, [allowed]);
+    }, async (err) => {
+      console.error("Picks listener failed", err);
+      try {
+        const snap = await getDocs(collection(db, PICKS_COLLECTION));
+        if (!cancelled) {
+          setPicksError(null);
+          setLeadersRaw(snap.docs.map(d => d.data()));
+        }
+      } catch (e2) {
+        if (!cancelled) setPicksError(e2?.message || err?.message || "Could not load league picks.");
+      }
+    });
+    return () => { cancelled = true; unsubscribe(); };
+  }, [allowed, reloadTick]);
 
   // --- 3b. Preview mode: fabricate a league from live ESPN games ---
   useEffect(() => {
@@ -292,8 +338,7 @@ function App() {
         if (fetchedWeeksRef.current.has(w)) continue;
         fetchedWeeksRef.current.add(w);
         try {
-          const res = await fetch(`https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?week=${w}&seasontype=2&dates=${SEASON}`);
-          const data = await res.json();
+          const data = await espnJson(`scoreboard?week=${w}&seasontype=2&dates=${SEASON}`);
           const winners = [], ties = [];
           (data.events || []).forEach(g => {
             const comp = g.competitions?.[0]?.competitors || [];
@@ -311,15 +356,18 @@ function App() {
 
   // --- 5. Auto-detect the current NFL week on load ---
   useEffect(() => {
-    const detectWeek = async () => {
+    let retryTimer;
+    const detectWeek = async (attempt = 0) => {
       try {
-        const res = await fetch('https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard');
-        const data = await res.json();
+        const data = await espnJson('scoreboard');
         if (data?.season?.type === 2 && data?.week?.number) setCurrentWeek(Number(data.week.number));
-      } catch { /* offseason or API hiccup — stay on week 1 */ }
+      } catch {
+        if (attempt < 2) retryTimer = setTimeout(() => detectWeek(attempt + 1), 2500);
+      }
     };
     detectWeek();
-  }, []);
+    return () => clearTimeout(retryTimer);
+  }, [reloadTick]);
 
   // --- 6. Reset local pick state when changing weeks ---
   useEffect(() => {
@@ -382,14 +430,21 @@ function App() {
       setPicks(dbPicks);
       setTiebreaker(getTiebreakerFor(mine, currentWeek) ?? "");
       setHasSubmitted(true);
+    } else if (mine && hasSubmitted) {
+      setPicks({});
+      setTiebreaker("");
+      setHasSubmitted(false);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [leaders, currentWeek, user]);
 
   // --- 8. ESPN games + news (poll every 60s for live scores) ---
   useEffect(() => {
-    const fetchData = async () => {
+    let quickRetry;
+    const fetchData = async (isRetry = false) => {
       if (OLD_WEEKS[currentWeek]) {
         const archive = OLD_WEEKS[currentWeek];
+        setGamesError(null);
         setGames(archive.games.map((g, i) => ({
             id: g.id || String(i),
             status: { type: { shortDetail: 'Final', state: 'post' } },
@@ -402,8 +457,7 @@ function App() {
         return;
       }
       try {
-        const gamesRes = await fetch(`https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?week=${currentWeek}&seasontype=2&dates=${SEASON}`);
-        const gamesData = await gamesRes.json();
+        const gamesData = await espnJson(`scoreboard?week=${currentWeek}&seasontype=2&dates=${SEASON}`);
         const processedGames = (gamesData.events || []).map(g => {
             const winner = g.competitions[0].competitors.find(c => c.winner === true)?.team.abbreviation;
             const odds = g.competitions[0].odds && g.competitions[0].odds[0] ? g.competitions[0].odds[0].details : "";
@@ -413,6 +467,7 @@ function App() {
             return { ...g, winner, oddsString: odds, pregameLine: (pre ? odds : lineCacheRef.current[g.id]) || odds || "" };
         }).sort((a, b) => new Date(a.date || 0) - new Date(b.date || 0)); // kickoff order: TNF → Sunday → MNF
         setGames(processedGames);
+        setGamesError(null);
 
         // The scoreboard drops a game's line once it ends, but the per-game summary
         // keeps it. The breakdown snapshots need it to price games as of Sunday.
@@ -420,22 +475,27 @@ function App() {
         if (missing.length) {
           await Promise.all(missing.map(async g => {
             try {
-              const d = await (await fetch(`https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary?event=${g.id}`)).json();
+              const d = await espnJson(`summary?event=${g.id}`);
               lineCacheRef.current[g.id] = d.pickcenter?.[0]?.details || "";
             } catch { /* try again on the next poll */ }
           }));
           setGames(gs => gs.map(g => g.pregameLine ? g : { ...g, pregameLine: lineCacheRef.current[g.id] || "" }));
         }
 
-        const newsRes = await fetch('https://site.api.espn.com/apis/site/v2/sports/football/nfl/news');
-        const newsData = await newsRes.json();
-        setNews(newsData.articles || []);
-      } catch (error) { console.error("API Error", error); }
+        try {
+          const newsData = await espnJson('news');
+          setNews(newsData.articles || []);
+        } catch { /* news ticker is non-critical */ }
+      } catch (error) {
+        console.error("API Error", error);
+        setGamesError("Couldn't reach the NFL schedule/scores feed. If an adblocker or shield is active, pause it or tap Retry.");
+        if (!isRetry) quickRetry = setTimeout(() => fetchData(true), 3500);
+      }
     };
-    const refreshInterval = setInterval(fetchData, 60000);
-    fetchData();
-    return () => clearInterval(refreshInterval);
-  }, [currentWeek]);
+    const refreshInterval = setInterval(() => fetchData(false), 60000);
+    fetchData(false);
+    return () => { clearInterval(refreshInterval); clearTimeout(quickRetry); };
+  }, [currentWeek, reloadTick]);
 
   // --- HELPERS ---
   const getWeeklyFee = () => (currentWeek === DOUBLE_FEE_WEEK ? 20 : ENTRY_FEE);
@@ -939,40 +999,99 @@ function App() {
       await updateDoc(doc(db, "config", "settings"), { adminEmails: has ? arrayRemove(email) : arrayUnion(email) });
     } catch (e) { console.error(e); alert("Error: " + e.message); }
   };
-  // 💾 Backups: full JSON snapshot of the season (picks, payments, config) + restore
+  // 💾 Backups: full JSON snapshot of the season (picks, payments, config) + cloud history + restore
+  const buildBackupSnapshot = async () => {
+    const snap = await getDocs(collection(db, PICKS_COLLECTION));
+    const players = {};
+    snap.forEach(d => { players[d.id] = d.data(); });
+    const settings = (await getDoc(doc(db, "config", "settings"))).data() || {};
+    const priv = (await getDoc(doc(db, "config", "private"))).data() || {};
+    return {
+      app: 'pickempro', season: SEASON, exportedAt: new Date().toISOString(),
+      collections: { [PICKS_COLLECTION]: players, 'config/settings': settings, 'config/private': priv }
+    };
+  };
+  const triggerJsonDownload = (backup, suffix = '') => {
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    const stamp = (backup.exportedAt || new Date().toISOString()).slice(0, 16).replace(/[:T]/g, '-');
+    a.download = `pickempro-backup-${SEASON}-${stamp}${suffix}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
   const downloadBackup = async () => {
     try {
-      const snap = await getDocs(collection(db, PICKS_COLLECTION));
-      const players = {};
-      snap.forEach(d => { players[d.id] = d.data(); });
-      const settings = (await getDoc(doc(db, "config", "settings"))).data() || {};
-      const priv = (await getDoc(doc(db, "config", "private"))).data() || {};
-      const backup = {
-        app: 'pickempro', season: SEASON, exportedAt: new Date().toISOString(),
-        collections: { [PICKS_COLLECTION]: players, 'config/settings': settings, 'config/private': priv }
-      };
-      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = `pickempro-backup-${SEASON}-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')}.json`;
-      a.click();
-      URL.revokeObjectURL(a.href);
+      triggerJsonDownload(await buildBackupSnapshot());
     } catch (e) { console.error(e); alert("Backup failed: " + e.message); }
+  };
+  const applyBackupSnapshot = async (data) => {
+    const players = data.collections && data.collections[PICKS_COLLECTION];
+    if (data.app !== 'pickempro' || !players) { alert(`Not a valid ${PICKS_COLLECTION} backup file.`); return false; }
+    if (!window.confirm(`Restore snapshot from ${data.exportedAt}?\n\nThis OVERWRITES all current picks, payments, and league settings with the backup's contents.`)) return false;
+    const batch = writeBatch(db);
+    Object.entries(players).forEach(([id, d]) => batch.set(doc(db, PICKS_COLLECTION, id), reviveTimestamps(d)));
+    if (data.collections['config/settings']) batch.set(doc(db, "config", "settings"), reviveTimestamps(data.collections['config/settings']));
+    if (data.collections['config/private']) batch.set(doc(db, "config", "private"), reviveTimestamps(data.collections['config/private']));
+    await batch.commit();
+    alert("✅ Snapshot restored.");
+    return true;
   };
   const restoreBackup = async (file) => {
     try {
-      const data = JSON.parse(await file.text());
-      const players = data.collections && data.collections[PICKS_COLLECTION];
-      if (data.app !== 'pickempro' || !players) { alert(`Not a valid ${PICKS_COLLECTION} backup file.`); return; }
-      if (!window.confirm(`Restore snapshot from ${data.exportedAt}?\n\nThis OVERWRITES all current picks, payments, and league settings with the backup's contents.`)) return;
-      const batch = writeBatch(db);
-      Object.entries(players).forEach(([id, d]) => batch.set(doc(db, PICKS_COLLECTION, id), d));
-      if (data.collections['config/settings']) batch.set(doc(db, "config", "settings"), data.collections['config/settings']);
-      if (data.collections['config/private']) batch.set(doc(db, "config", "private"), data.collections['config/private']);
-      await batch.commit();
-      alert("✅ Snapshot restored.");
+      await applyBackupSnapshot(JSON.parse(await file.text()));
     } catch (e) { console.error(e); alert("Restore failed: " + e.message); }
   };
+  const loadCloudBackups = async () => {
+    if (!isAdmin || PREVIEW || !auth.currentUser) return;
+    try {
+      const token = await auth.currentUser.getIdToken();
+      const res = await fetch(`/api/backups?season=${SEASON}`, { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) return;
+      const data = await res.json();
+      setCloudBackups(data.items || []);
+      setCloudCronConfigured(!!data.cronConfigured);
+    } catch (e) { console.warn("Cloud backups list failed", e); }
+  };
+  const saveCloudSnapshot = async (source = 'admin', silent = false) => {
+    if (!isAdmin || PREVIEW || !auth.currentUser) return;
+    setCloudBusy(true);
+    try {
+      const backup = await buildBackupSnapshot();
+      const token = await auth.currentUser.getIdToken();
+      const res = await fetch('/api/backups', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ season: SEASON, source, backup })
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await loadCloudBackups();
+      if (!silent) alert("☁️ Cloud snapshot saved!");
+    } catch (e) {
+      console.error("Cloud backup failed", e);
+      if (!silent) alert("Cloud backup failed: " + e.message);
+    } finally { setCloudBusy(false); }
+  };
+  const fetchCloudSnapshot = async (key) => {
+    const token = await auth.currentUser.getIdToken();
+    const res = await fetch(`/api/backups?season=${SEASON}&key=${encodeURIComponent(key)}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  };
+  const downloadCloudSnapshot = async (key) => {
+    try { triggerJsonDownload(await fetchCloudSnapshot(key), '-cloud'); }
+    catch (e) { console.error(e); alert("Download failed: " + e.message); }
+  };
+  const restoreCloudSnapshot = async (key) => {
+    try { await applyBackupSnapshot(await fetchCloudSnapshot(key)); }
+    catch (e) { console.error(e); alert("Restore failed: " + e.message); }
+  };
+  useEffect(() => {
+    if (view === 'admin' && adminTab === 'overview' && isAdmin && !PREVIEW) loadCloudBackups();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, adminTab, isAdmin]);
 
   // Roster management: works even for members who haven't logged in yet (placeholder docs)
   const findRealPlayerByEmail = (email) => leaders.find(l => !String(l.userId).startsWith('guest_') && (l.email || '').toLowerCase() === email.toLowerCase());
@@ -1114,14 +1233,17 @@ function App() {
       if (!winner) { alert("No winner calculated yet."); return; }
       const name = getDisplayName(winner);
       if (!window.confirm(`Declare ${name} as Week ${currentWeek} Winner?`)) return;
-      await updateDoc(doc(db, "config", "settings"), {
-        [`winners.${currentWeek}`]: name,
-        // snapshot this week's ⚡ Power Points so season standings survive ESPN odds disappearing
-        [`powerScores.${currentWeek}`]: Object.fromEntries(leaders.map(p => [p.userId, getPowerPointsForPlayer(p)])),
-        // snapshot correct counts too — feeds the season 🆙 XP / level system
-        [`weekScores.${currentWeek}`]: Object.fromEntries(leaders.map(p => [p.userId, getCorrectCountForPlayer(p)]))
-      });
-      alert("✅ Winner Saved!");
+      try {
+        await updateDoc(doc(db, "config", "settings"), {
+          [`winners.${currentWeek}`]: name,
+          // snapshot this week's ⚡ Power Points so season standings survive ESPN odds disappearing
+          [`powerScores.${currentWeek}`]: Object.fromEntries(leaders.map(p => [p.userId, getPowerPointsForPlayer(p)])),
+          // snapshot correct counts too — feeds the season 🆙 XP / level system
+          [`weekScores.${currentWeek}`]: Object.fromEntries(leaders.map(p => [p.userId, getCorrectCountForPlayer(p)]))
+        });
+        saveCloudSnapshot('finalize', true);
+        alert("✅ Winner Saved!");
+      } catch (e) { console.error(e); alert("Error finalizing winner: " + e.message); }
   };
   const addGuest = async () => {
     if (!newEmailInput) return;
@@ -1272,6 +1394,12 @@ function App() {
           </div>
 
           <main style={{ maxWidth: '900px', margin: '0 auto', padding: '0 16px' }}>
+            {(gamesError || picksError) && (
+              <div className="glass" style={{ padding: '12px 16px', marginBottom: '18px', borderColor: 'rgba(255,92,108,0.45)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '13px', color: 'var(--red)' }}>⚠️ {gamesError || picksError}</span>
+                <button className="btn btn-ghost" style={{ padding: '6px 14px', fontSize: '12px' }} onClick={() => setReloadTick(t => t + 1)}>↻ Retry</button>
+              </div>
+            )}
 
             {/* === 🚀 KICKOFF (pre-season lobby: confirm, costs, rules, tab guide) === */}
             {view === 'kickoff' && (() => {
@@ -1886,19 +2014,52 @@ function App() {
                         <button className="btn btn-gold" style={{ padding: '14px' }} onClick={finalizeWeekWinner}>🏆 Finalize Week {currentWeek} Winner: {getDisplayName(declaredWinner)}</button>
                       )}
 
-                      {/* 💾 Backups */}
+                      {/* 💾 Backups (Scheduled Cloud + Local JSON) */}
                       <div className="glass" style={{ padding: '18px 22px' }}>
-                        <h3 style={{ marginTop: 0, fontSize: '15px', color: 'var(--muted)' }}>💾 Backups</h3>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '12px' }}>
+                          <h3 style={{ margin: 0, fontSize: '15px', color: 'var(--muted)' }}>💾 Backups</h3>
+                          {cloudCronConfigured !== null && (
+                            <span className={`pill ${cloudCronConfigured ? 'pill-green' : 'pill-gold'}`}>
+                              {cloudCronConfigured ? '⏰ AUTO-BACKUP: SUN & TUE' : '⚙️ CRON NEEDS SERVICE KEY'}
+                            </span>
+                          )}
+                        </div>
                         <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
-                          <button className="btn btn-green" onClick={downloadBackup}>⬇ Download Snapshot</button>
+                          <button className="btn btn-gold" disabled={cloudBusy} onClick={() => saveCloudSnapshot('admin', false)}>
+                            {cloudBusy ? '☁️ Saving…' : '☁️ Save Cloud Snapshot'}
+                          </button>
+                          <button className="btn btn-green" onClick={downloadBackup}>⬇ Download JSON</button>
                           <label className="btn btn-danger" style={{ cursor: 'pointer' }}>
-                            ⚠ Restore Snapshot…
+                            ⚠ Restore JSON…
                             <input type="file" accept="application/json,.json" style={{ display: 'none' }} onChange={(e) => { const f = e.target.files && e.target.files[0]; if (f) restoreBackup(f); e.target.value = ''; }} />
                           </label>
                         </div>
                         <div style={{ fontSize: '11px', color: 'var(--muted)', marginTop: '10px', lineHeight: 1.6 }}>
-                          Snapshot = every player's picks, payments, and league settings as one JSON file. Download one after each week's finalize (and before any app update). Restore overwrites current data with the file's contents.
+                          Cloud snapshots save automatically every Sunday &amp; Tuesday (and whenever you finalize a week).
+                          {cloudCronConfigured === false && ' Add FIREBASE_SERVICE_ACCOUNT in Netlify env vars to enable unattended Sun/Tue cron runs.'}
                         </div>
+                        {cloudBackups.length > 0 && (
+                          <div style={{ marginTop: '14px', borderTop: '1px solid var(--card-border)', paddingTop: '10px', maxHeight: '240px', overflowY: 'auto' }}>
+                            <div className="section-label" style={{ margin: '0 0 6px 0', fontSize: '11px' }}>☁️ Cloud Snapshot History ({cloudBackups.length})</div>
+                            {cloudBackups.map(b => {
+                              const when = b.exportedAt ? new Date(b.exportedAt).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : b.key;
+                              const tagCls = b.source === 'scheduled' ? 'pill-green' : b.source === 'finalize' ? 'pill-gold' : '';
+                              return (
+                                <div key={b.key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', padding: '7px 0', borderBottom: '1px solid rgba(255,255,255,0.04)', fontSize: '12px', flexWrap: 'wrap' }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                    <span style={{ fontWeight: 700 }}>{when}</span>
+                                    <span className={`pill ${tagCls}`}>{String(b.source || 'cloud').toUpperCase()}</span>
+                                    {b.playerCount !== null && <span style={{ color: 'var(--muted)', fontSize: '11px' }}>{b.playerCount} players</span>}
+                                  </div>
+                                  <div style={{ display: 'flex', gap: '6px' }}>
+                                    <button className="btn btn-ghost" style={{ padding: '4px 10px', fontSize: '11px' }} onClick={() => downloadCloudSnapshot(b.key)}>⬇ JSON</button>
+                                    <button className="btn btn-danger" style={{ padding: '4px 10px', fontSize: '11px' }} onClick={() => restoreCloudSnapshot(b.key)}>↺ Restore</button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
