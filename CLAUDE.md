@@ -13,28 +13,34 @@ admin). Read this first; `README.md` has the player-facing rules and setup steps
   `firebase deploy --only firestore:rules` run by the owner (project `nfl-pick-em-2025`).
   Say so whenever you change that file.
 - Netlify env var `ANTHROPIC_API_KEY` powers The Booth (see below).
+- Netlify env var `FIREBASE_SERVICE_ACCOUNT` (Firebase service account JSON, raw or base64)
+  powers unattended Sunday/Tuesday scheduled cloud backups to Netlify Blobs.
 
 ## Stack & files
 
 React 19 + Vite 7 SPA, Firebase (Google sign-in + Firestore), ESPN's public API for
-games/scores/odds/news, two Netlify Functions. No test suite — verify with
+games/scores/odds/news, four Netlify Functions. No test suite — verify with
 `npm run lint` and `npm run build` (run `npm ci` first in a fresh checkout).
 
 | File | What's in it |
 |---|---|
-| `src/App.jsx` (~2,150 lines) | Essentially the whole app: state, data loading, scoring, all views, admin actions. Numbered `// --- N.` comments mark the effects; `// --- HELPERS ---`, `// --- ACTIONS ---`, `// --- ADMIN ACTIONS ---`, `// --- RENDER HELPERS ---` mark sections. |
+| `src/App.jsx` (~2,290 lines) | Essentially the whole app: state, data loading, scoring, all views, admin actions. Numbered `// --- N.` comments mark the effects; `// --- HELPERS ---`, `// --- ACTIONS ---`, `// --- ADMIN ACTIONS ---`, `// --- RENDER HELPERS ---` mark sections. |
 | `src/recap.js` | Pure functions (no React/Firebase): broadcast-slot labels (TNF/Sun AM/…), the "How to Win" week breakdown (enumerates every remaining outcome, ≤12 open games), tiebreaker range text. |
 | `src/firebase.js` | Firebase config (public by design) + Google sign-in (popup on desktop, redirect on mobile). `authDomain` is the Netlify domain. |
-| `public/_redirects` | Proxies `/__/auth/*` to Firebase so sign-in is same-origin (fixes mobile login). |
+| `public/_redirects` | Proxies `/__/auth/*` to Firebase (same-origin mobile login) and `/api/espn/*` to ESPN (avoids browser tracker/adblocker blocks). |
 | `firestore.rules` | The real security. Members-only reads, players write only their own doc, payment flags admin-only, Survivor picks lock at kickoff server-side. |
 | `netlify/functions/booth.mts` | `POST /api/booth` — returns the cached roast or kicks off the writer. |
 | `netlify/functions/booth-background.mts` | Background function that calls Claude to write the roast and saves it to Netlify Blobs. |
 | `netlify/lib/booth.mts` | Shared Booth code: system prompt, membership check (via Firestore REST with the user's token), cache keys, `MAX_PER_WEEK = 40` cap. |
+| `netlify/functions/backup-scheduled.mts` | Scheduled function (`30 21 * * 0,2` — Sun & Tue) that exports Firestore to Netlify Blobs. |
+| `netlify/functions/backups.mts` | `GET/POST /api/backups` — admin-only cloud snapshot list, download, and manual/finalize save. |
+| `netlify/lib/backup.mts` | Shared backup code: Web Crypto Google OAuth JWT, Firestore REST exporter, Timestamp serializer, 40-snapshot retention. |
 | `public/*.mp3`, `introclip.mp4` | Sound effects and the season intro video. |
 
 ## Season config (top of `src/App.jsx`)
 
-`SEASON = 2026` (drives the `picks_2026` collection and ESPN `dates=` param),
+`SEASON = 2026` (drives the `picks_2026` collection and ESPN `dates=` param — keep
+`CURRENT_SEASON` in `netlify/lib/backup.mts` in sync),
 `ENTRY_FEE = 10`, `DOUBLE_FEE_WEEK = 12` (Thanksgiving, $20), `SURVIVOR_FEE = 20`,
 `SEASON_POT_FEE = 20`, `SEASON_KICKOFF`, `ADMIN_EMAILS` (founders — keep in sync with
 `firestore.rules`). `LEGACY_WEEKLY_WINNERS` / `OLD_WEEKS` are a frozen 2025 archive and
