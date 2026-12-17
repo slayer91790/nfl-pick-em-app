@@ -61,6 +61,27 @@ const espnJson = async (path) => {
   return await direct.json();
 };
 
+// Overall W-L(-T) record from an ESPN competitor object (ignoring home/road splits)
+const extractOverallRecord = (competitor) => {
+  const recs = competitor?.records;
+  if (!Array.isArray(recs) || !recs.length) return null;
+  const overall = recs.find(r => r.type === 'total')
+    || recs.find(r => /^(overall|ytd)$/i.test(r.name || ''))
+    || (!/^(home|road|away)$/i.test(recs[0]?.type || '') ? recs[0] : null);
+  return overall?.summary || null;
+};
+const harvestTeamRecords = (events) => {
+  const map = {};
+  (events || []).forEach(g => {
+    (g.competitions?.[0]?.competitors || []).forEach(c => {
+      const abbr = c.team?.abbreviation;
+      const rec = extractOverallRecord(c);
+      if (abbr && rec) map[abbr] = rec;
+    });
+  });
+  return map;
+};
+
 // Rehydrate serialized Firestore Timestamps when restoring a JSON backup so
 // server-side rules (like survivor_week*_lockAt comparisons) keep working.
 const reviveTimestamps = (val) => {
@@ -119,6 +140,7 @@ function App() {
   }, [leadersRaw]);
   const [currentWeek, setCurrentWeek] = useState(1);
   const [liveNflWeek, setLiveNflWeek] = useState(null);
+  const [teamRecords, setTeamRecords] = useState({}); // abbr -> overall W-L(-T) from the live week (fallback for future weeks)
   const [view, setView] = useState(() => new Date() < SEASON_KICKOFF ? 'kickoff' : 'dashboard');
 
   const [picks, setPicks] = useState({});
@@ -168,6 +190,7 @@ function App() {
 
   const lineCacheRef = useRef({}); // gameId -> pre-game line, kept after ESPN's scoreboard drops it
   const liveWeekInitRef = useRef(false); // only snap currentWeek to liveNflWeek once on initial load
+  const liveNflWeekRef = useRef(null);
   const liveWeekGamesRef = useRef({}); // week -> processedGames cache so Season Standings keep live week pts
   const legacyPhonesRef = useRef(null); // phones found in config/settings (pre-migration)
   const fetchedWeeksRef = useRef(new Set()); // past weeks already fetched for Survivor results
@@ -375,10 +398,15 @@ function App() {
         const data = await espnJson('scoreboard');
         if (data?.season?.type === 2 && data?.week?.number) {
           const w = Number(data.week.number);
+          liveNflWeekRef.current = w;
           setLiveNflWeek(w);
           if (!liveWeekInitRef.current) {
             liveWeekInitRef.current = true;
             setCurrentWeek(w);
+          }
+          if (Number(data?.season?.year) === SEASON) {
+            const recs = harvestTeamRecords(data.events);
+            if (Object.keys(recs).length) setTeamRecords(prev => ({ ...prev, ...recs }));
           }
         }
       } catch {
@@ -494,6 +522,10 @@ function App() {
         }).sort((a, b) => new Date(a.date || 0) - new Date(b.date || 0)); // kickoff order: TNF → Sunday → MNF
         liveWeekGamesRef.current[currentWeek] = processedGames;
         setGames(processedGames);
+        if (Number(gamesData?.season?.year) === SEASON && gamesData?.season?.type === 2 && liveNflWeekRef.current === currentWeek) {
+          const recs = harvestTeamRecords(gamesData.events);
+          if (Object.keys(recs).length) setTeamRecords(prev => ({ ...prev, ...recs }));
+        }
         setGamesError(null);
 
         // The scoreboard drops a game's line once it ends, but the per-game summary
@@ -618,6 +650,17 @@ function App() {
     if (!match) return null;
     const [, fav, num] = match;
     return abbr === fav ? `-${num}` : `+${num}`;
+  };
+
+  // Team's overall W-L(-T) record (e.g. "10-4" or "6-7-1"); falls back to the live
+  // week's standings if ESPN omits records on an upcoming future week.
+  const getTeamRecord = (game, side) => {
+    const direct = extractOverallRecord(side);
+    if (direct) return direct;
+    if (game?.status?.type?.state === 'pre' && liveNflWeek && currentWeek >= liveNflWeek) {
+      return teamRecords[side?.team?.abbreviation] || null;
+    }
+    return null;
   };
 
   // ⚡ POWER POINTS (experimental 2026): same picks, odds-weighted scoring.
@@ -1374,6 +1417,7 @@ function App() {
             const abbr = side.team.abbreviation;
             const ptVal = getPickPointValue(game, abbr);
             const spread = getTeamSpread(game, abbr);
+            const record = getTeamRecord(game, side);
             return (
               <div
                 className={`team-tile ${myPick === abbr ? 'selected' : ''} ${locked ? 'noclick' : ''}`}
@@ -1381,6 +1425,7 @@ function App() {
               >
                 {side.team.logo ? <img src={side.team.logo} alt={abbr} /> : <div className="team-logo-fallback">🏈</div>}
                 <div>{abbr}</div>
+                {record && <div className="team-record">{record}</div>}
                 <div style={{ display: 'flex', gap: '5px', alignItems: 'center' }}>
                   {spread && <span className={`odds-tag ${spread.startsWith('+') ? 'dog' : ''}`}>{spread}</span>}
                   {odds && <span className={`pt-badge ${ptVal === 3 ? 'pt3' : ptVal === 2 ? 'pt2' : ''}`}>⚡{ptVal}</span>}
@@ -1942,10 +1987,12 @@ function App() {
                             const isSel = myState.currentPick === abbr;
                             const clickable = canPick && !locked && !used;
                             const spread = getTeamSpread(game, abbr);
+                            const record = getTeamRecord(game, side);
                             return (
                               <div className={`team-tile ${isSel ? 'selected-gold' : ''} ${used ? 'used' : ''} ${clickable ? '' : 'noclick'}`} onClick={clickable ? () => pickSurvivorTeam(game, abbr) : undefined}>
                                 {side.team.logo ? <img src={side.team.logo} alt={abbr} /> : <div className="team-logo-fallback">🏈</div>}
                                 <div>{abbr}</div>
+                                {record && <div className="team-record">{record}</div>}
                                 {used ? <span className="pt-badge">USED</span> : (spread && <span className={`odds-tag ${spread.startsWith('+') ? 'dog' : ''}`}>{spread}</span>)}
                               </div>
                             );
