@@ -61,6 +61,39 @@ const espnJson = async (path) => {
   return await direct.json();
 };
 
+// 🔔 Notifications, PWA & SMS helpers
+const APP_URL = 'https://pickempro.netlify.app';
+const VALID_TABS = ['kickoff', 'dashboard', 'picks', 'matrix', 'survivor', 'winners', 'admin'];
+const PUSH_DISMISSED_KEY = 'pep_push_dismissed';
+const urlBase64ToUint8Array = (base64) => {
+  const pad = '='.repeat((4 - (base64.length % 4)) % 4);
+  const raw = atob((base64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
+};
+const formatCountdown = (ms) => {
+  if (ms === null || ms === undefined || ms <= 0) return 'now';
+  const totalMin = Math.floor(ms / 60000);
+  if (totalMin < 1) return '< 1m';
+  if (totalMin < 60) return `${totalMin}m`;
+  const totalHr = Math.floor(totalMin / 60);
+  if (totalHr < 24) return `${totalHr}h ${totalMin % 60}m`;
+  return `${Math.floor(totalHr / 24)}d ${totalHr % 24}h`;
+};
+const isIosDevice = () => typeof navigator !== 'undefined' && (/iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+const isStandalonePwa = () => typeof window !== 'undefined' && (window.matchMedia?.('(display-mode: standalone)').matches || window.navigator?.standalone === true);
+const normalizeSmsPhone = (raw) => {
+  const s = String(raw || '').trim();
+  const hasPlus = s.startsWith('+');
+  const digits = s.replace(/\D/g, '');
+  return digits ? `${hasPlus ? '+' : ''}${digits}` : '';
+};
+const buildSmsHref = (phones, body, ios = isIosDevice()) => {
+  const list = [...new Set((phones || []).map(normalizeSmsPhone).filter(Boolean))];
+  if (!list.length) return null;
+  const sep = ios ? '&' : '?';
+  return `sms:${list.join(',')}${sep}body=${encodeURIComponent(body || '')}`;
+};
+
 // Rehydrate serialized Firestore Timestamps when restoring a JSON backup so
 // server-side rules (like survivor_week*_lockAt comparisons) keep working.
 const reviveTimestamps = (val) => {
@@ -119,7 +152,13 @@ function App() {
   }, [leadersRaw]);
   const [currentWeek, setCurrentWeek] = useState(1);
   const [liveNflWeek, setLiveNflWeek] = useState(null);
-  const [view, setView] = useState(() => new Date() < SEASON_KICKOFF ? 'kickoff' : 'dashboard');
+  const [view, setView] = useState(() => {
+    if (typeof window !== 'undefined') {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t && VALID_TABS.includes(t)) return t;
+    }
+    return new Date() < SEASON_KICKOFF ? 'kickoff' : 'dashboard';
+  });
 
   const [picks, setPicks] = useState({});
   const [tiebreaker, setTiebreaker] = useState("");
@@ -165,6 +204,37 @@ function App() {
   const [cloudBackups, setCloudBackups] = useState([]);
   const [cloudCronConfigured, setCloudCronConfigured] = useState(null);
   const [cloudBusy, setCloudBusy] = useState(false);
+
+  // 🔔 Notification, push subscription & admin nudge state
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [pushConfigured, setPushConfigured] = useState(() => PREVIEW);
+  const [vapidPublicKey, setVapidPublicKey] = useState(null);
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [pushDeviceCount, setPushDeviceCount] = useState(0);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushModalOpen, setPushModalOpen] = useState(false);
+  const [pushFeedback, setPushFeedback] = useState(null);
+  const [pushBannerDismissed, setPushBannerDismissed] = useState(() => {
+    try { return !!localStorage.getItem(PUSH_DISMISSED_KEY); } catch { return false; }
+  });
+  const [adminPushInfo, setAdminPushInfo] = useState(() => PREVIEW ? {
+    cronReady: true,
+    subscribers: [
+      { uid: 'preview-me', email: ADMIN_EMAILS[0], deviceCount: 1, updatedAt: new Date().toISOString() },
+      { uid: 'preview-1', email: 'albert@example.com', deviceCount: 2, updatedAt: new Date().toISOString() },
+      { uid: 'preview-6', email: 'andy@example.com', deviceCount: 1, updatedAt: new Date().toISOString() },
+    ],
+    recentLog: [
+      { at: new Date(Date.now() - 86400_000).toISOString(), week: 1, trigger: 'opener', targetCount: 3, reachedCount: 2, sent: 2, failed: 0, pruned: 0 },
+      { at: new Date(Date.now() - 3600_000).toISOString(), week: 1, trigger: 'manual', by: ADMIN_EMAILS[0], targetCount: 2, reachedCount: 1, sent: 1, failed: 0, pruned: 0 },
+    ],
+  } : { cronReady: false, subscribers: [], recentLog: [] });
+  const [nudgeBusy, setNudgeBusy] = useState(false);
+  const [nudgeResult, setNudgeResult] = useState(null);
+  const [nudgeScope, setNudgeScope] = useState('confirmed');
+  const [nudgeTone, setNudgeTone] = useState('standard');
+  const [nudgeDraft, setNudgeDraft] = useState({ key: '', text: '' });
+  const [nudgeCopied, setNudgeCopied] = useState(false);
 
   const lineCacheRef = useRef({}); // gameId -> pre-game line, kept after ESPN's scoreboard drops it
   const liveWeekInitRef = useRef(false); // only snap currentWeek to liveNflWeek once on initial load
@@ -286,22 +356,23 @@ function App() {
     const names = ['Luis S.', 'Albert H.', 'Osvaldo S.', 'Art V.', 'Roman G.', 'Timothy A.', 'Andy R.', 'Louis G.'];
     setLeadersRaw(names.map((n, idx) => {
       const weekPicks = {};
-      games.forEach((g, i) => {
-        const comp = g.competitions[0].competitors;
-        weekPicks[g.id] = comp[(idx + i) % 2]?.team.abbreviation;
-      });
+      if (idx < 6) {
+        games.forEach((g, i) => {
+          const comp = g.competitions[0].competitors;
+          weekPicks[g.id] = comp[(idx + i) % 2]?.team.abbreviation;
+        });
+      }
       const firstGame = games[idx % games.length];
       return {
         userId: idx === 0 ? 'preview-me' : `preview-${idx}`,
         userName: n, photo: '', email: `${n.split(' ')[0].toLowerCase()}@example.com`,
-        [`week${currentWeek}`]: weekPicks,
-        [`tiebreaker_week${currentWeek}`]: String(38 + idx * 3),
+        ...(idx < 6 ? { [`week${currentWeek}`]: weekPicks, [`tiebreaker_week${currentWeek}`]: String(38 + idx * 3) } : {}),
         [`paid_week${currentWeek}`]: idx % 3 !== 0,
-        survivor_optIn: idx < 6,
-        survivor_paid: idx < 6 && idx % 2 === 0,
+        survivor_optIn: idx < 7,
+        survivor_paid: idx < 7 && idx % 2 === 0,
         season_paid: idx % 4 !== 1,
         confirmed: idx < 7,
-        [`survivor_week${currentWeek}`]: idx < 6 ? weekPicks[firstGame.id] : undefined
+        ...(idx < 5 && games[idx % games.length] ? { [`survivor_week${currentWeek}`]: weekPicks[firstGame.id] } : {})
       };
     }));
     const uid = (i) => i === 0 ? 'preview-me' : `preview-${i}`;
@@ -309,8 +380,9 @@ function App() {
     setLeadersRaw(prev => [...prev, { userId: 'guest_albert@example_com', userName: 'Albert', photo: '', email: 'albert@example.com', placeholderFor: 'albert@example.com', confirmed: true, prepaid_weekly: true }]);
     setPowerScores({ [currentWeek]: Object.fromEntries(names.map((_, i) => [uid(i), 22 - i * 2])) });
     setWeekScores({ 101: Object.fromEntries(names.map((_, i) => [uid(i), 12 - i])), 102: Object.fromEntries(names.map((_, i) => [uid(i), 11 - i])) });
-    setGuestList(['albert@example.com', 'ozzy@example.com', 'art@example.com', 'roman@example.com']);
-    setNicknames({ 'albert@example_com': 'Albert', 'ozzy@example_com': 'Ozzy', 'art@example_com': 'Art', 'roman@example_com': 'Roman' });
+    setGuestList(['albert@example.com', 'ozzy@example.com', 'art@example.com', 'roman@example.com', 'andy@example.com', 'louis@example.com']);
+    setNicknames({ 'albert@example_com': 'Albert', 'ozzy@example_com': 'Ozzy', 'art@example_com': 'Art', 'roman@example_com': 'Roman', 'andy@example_com': 'Andy', 'louis@example_com': 'Louis' });
+    setPhoneNumbers({ 'albert@example_com': '+15551234567', 'andy@example_com': '+15559876543', 'timothy@example_com': '+15552223333' });
     setAdminEmails(['albert@example.com']);
   }, [games, currentWeek]);
 
@@ -333,6 +405,44 @@ function App() {
     }, (err) => console.error("Private config listener failed", err));
     return () => unsubscribe();
   }, [allowed, isAdmin]);
+
+  // --- 4c. ⏰ Live clock tick (keeps kickoff countdowns fresh) ---
+  useEffect(() => {
+    const id = setInterval(() => setNowTick(Date.now()), 60000);
+    return () => clearInterval(id);
+  }, []);
+
+  // --- 4d. 🔔 Deep-link when a player taps a push notification in an open tab ---
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const onMsg = (e) => {
+      const tab = e.data?.type === 'NAVIGATE_TAB' ? e.data.tab : null;
+      if (tab && VALID_TABS.includes(tab)) setView(tab);
+    };
+    navigator.serviceWorker.addEventListener('message', onMsg);
+    return () => navigator.serviceWorker.removeEventListener('message', onMsg);
+  }, []);
+
+  // --- 4e. 🔔 Check push configuration + this user's subscription ---
+  useEffect(() => {
+    if (!allowed || PREVIEW || !auth.currentUser) return;
+    let cancelled = false;
+    const loadPush = async () => {
+      try {
+        const token = await auth.currentUser.getIdToken();
+        const res = await fetch('/api/push', { headers: { Authorization: `Bearer ${token}` } });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (cancelled) return;
+        setPushConfigured(!!data.configured);
+        setVapidPublicKey(data.vapidPublicKey || null);
+        setPushSubscribed(!!data.subscribed);
+        setPushDeviceCount(data.deviceCount || 0);
+      } catch (e) { console.warn('Push status load failed', e); }
+    };
+    loadPush();
+    return () => { cancelled = true; };
+  }, [allowed, user]);
 
   // --- 4b. Past weeks' winners (fetched once per completed week, for Survivor eliminations) ---
   useEffect(() => {
@@ -1152,9 +1262,195 @@ function App() {
     catch (e) { console.error(e); alert("Restore failed: " + e.message); }
   };
   useEffect(() => {
-    if (view === 'admin' && adminTab === 'overview' && isAdmin && !PREVIEW) loadCloudBackups();
+    if (view === 'admin' && adminTab === 'overview' && isAdmin && !PREVIEW) {
+      loadCloudBackups();
+      loadAdminPushInfo();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, adminTab, isAdmin]);
+
+  // 🔔 Push notifications & Admin Nudge Center actions
+  const getPlayerPhone = (email) => {
+    const e = String(email || '').trim();
+    if (!e) return '';
+    return phoneNumbers[sanitizeEmail(e.toLowerCase())] || phoneNumbers[sanitizeEmail(e)] || '';
+  };
+  const dismissPushBanner = () => {
+    setPushBannerDismissed(true);
+    try { localStorage.setItem(PUSH_DISMISSED_KEY, '1'); } catch { /* storage unavailable */ }
+  };
+  const loadAdminPushInfo = async () => {
+    if (!isAdmin || PREVIEW || !auth.currentUser) return;
+    try {
+      const token = await auth.currentUser.getIdToken();
+      const res = await fetch('/api/push?scope=admin', { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) return;
+      const data = await res.json();
+      setPushConfigured(!!data.configured);
+      setVapidPublicKey(data.vapidPublicKey || null);
+      setAdminPushInfo({
+        cronReady: !!data.cronReady,
+        subscribers: Array.isArray(data.subscribers) ? data.subscribers : [],
+        recentLog: Array.isArray(data.recentLog) ? data.recentLog : [],
+      });
+    } catch (e) { console.warn('Admin push info load failed', e); }
+  };
+  const enablePushReminders = async () => {
+    setPushFeedback(null);
+    if (PREVIEW) {
+      setPushSubscribed(true);
+      setPushDeviceCount(1);
+      setPushFeedback({ ok: true, msg: '✅ Preview mode: reminders toggled on!' });
+      return;
+    }
+    if (isIosDevice() && !isStandalonePwa()) {
+      setPushFeedback({ ok: false, msg: 'On iPhone/iPad, add Pick \'Em Pro to your Home Screen first, then open it from the icon.' });
+      return;
+    }
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      setPushFeedback({ ok: false, msg: 'This browser doesn\'t support push notifications. Try Chrome, Edge, or Safari (Home Screen app on iOS).' });
+      return;
+    }
+    if (!pushConfigured || !vapidPublicKey) {
+      setPushFeedback({ ok: false, msg: 'Push alerts aren\'t turned on by the commissioner yet (VAPID keys needed in Netlify).' });
+      return;
+    }
+    setPushBusy(true);
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        setPushFeedback({ ok: false, msg: perm === 'denied' ? 'Notifications are blocked in your browser/phone settings. Allow them for this site and try again.' : 'Permission dismissed — tap Enable when ready.' });
+        return;
+      }
+      const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      await navigator.serviceWorker.ready;
+      const existing = await reg.pushManager.getSubscription();
+      const sub = existing || await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+      });
+      const token = await auth.currentUser.getIdToken();
+      const res = await fetch('/api/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'subscribe', subscription: sub.toJSON() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setPushSubscribed(true);
+      setPushDeviceCount(data.deviceCount || 1);
+      setPushBannerDismissed(true);
+      setPushFeedback({ ok: true, msg: '✅ Reminders enabled! Tap "Send Test Alert" to verify your phone gets it.' });
+      if (isAdmin) loadAdminPushInfo();
+    } catch (e) {
+      console.error('Enable push failed', e);
+      setPushFeedback({ ok: false, msg: `Couldn't enable push: ${e.message}` });
+    } finally { setPushBusy(false); }
+  };
+  const disablePushReminders = async () => {
+    setPushFeedback(null);
+    if (PREVIEW) {
+      setPushSubscribed(false);
+      setPushDeviceCount(0);
+      setPushFeedback({ ok: true, msg: 'Preview mode: reminders turned off.' });
+      return;
+    }
+    setPushBusy(true);
+    try {
+      let endpoint;
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+        const sub = reg ? await reg.pushManager.getSubscription() : null;
+        if (sub) {
+          endpoint = sub.endpoint;
+          await sub.unsubscribe().catch(() => {});
+        }
+      }
+      const token = await auth.currentUser.getIdToken();
+      const res = await fetch('/api/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'unsubscribe', endpoint }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setPushSubscribed(!!data.subscribed);
+      setPushDeviceCount(data.deviceCount || 0);
+      setPushFeedback({ ok: true, msg: 'Turned off reminders on this device.' });
+      if (isAdmin) loadAdminPushInfo();
+    } catch (e) {
+      console.error('Disable push failed', e);
+      setPushFeedback({ ok: false, msg: `Couldn't disable push: ${e.message}` });
+    } finally { setPushBusy(false); }
+  };
+  const sendTestPush = async () => {
+    setPushFeedback(null);
+    if (PREVIEW) {
+      setPushFeedback({ ok: true, msg: '✅ Preview mode: test alert simulated!' });
+      return;
+    }
+    setPushBusy(true);
+    try {
+      const token = await auth.currentUser.getIdToken();
+      const res = await fetch('/api/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'test' }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setPushFeedback({ ok: true, msg: `📲 Test alert sent to ${data.sent} device${data.sent === 1 ? '' : 's'}!` });
+    } catch (e) {
+      console.error('Test push failed', e);
+      setPushFeedback({ ok: false, msg: e.message });
+    } finally { setPushBusy(false); }
+  };
+  const sendAdminPushRemind = async (targets, customMessage) => {
+    if (!targets.length) return;
+    setNudgeResult(null);
+    if (PREVIEW) {
+      const subEmails = new Set(adminPushInfo.subscribers.map(s => s.email.toLowerCase()));
+      const reached = targets.filter(t => subEmails.has(String(t.email || '').toLowerCase())).length;
+      setNudgeResult({ ok: true, msg: `Preview: would push ${reached} player${reached === 1 ? '' : 's'} · ${targets.length - reached} have push off` });
+      return;
+    }
+    setNudgeBusy(true);
+    try {
+      const token = await auth.currentUser.getIdToken();
+      const res = await fetch('/api/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action: 'remind', week: currentWeek, targets, message: customMessage }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setNudgeResult({
+        ok: true,
+        msg: `🔔 Sent to ${data.reachedCount} player${data.reachedCount === 1 ? '' : 's'} (${data.sent} device${data.sent === 1 ? '' : 's'})${data.noPushCount ? ` · ${data.noPushCount} have push off` : ''}${data.pruned ? ` · ${data.pruned} stale removed` : ''}`,
+      });
+      loadAdminPushInfo();
+    } catch (e) {
+      console.error('Admin push remind failed', e);
+      setNudgeResult({ ok: false, msg: `Push failed: ${e.message}` });
+    } finally { setNudgeBusy(false); }
+  };
+  const copyNudgeText = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNudgeCopied(true);
+      setTimeout(() => setNudgeCopied(false), 2000);
+    } catch {
+      alert('Copy failed — select the message text above and copy it manually.');
+    }
+  };
+  const openEditPhoneFor = (email) => {
+    const clean = String(email || '').toLowerCase().trim();
+    const matched = guestList.find(g => g.toLowerCase().trim() === clean) || clean;
+    setAdminProfileEmail(matched);
+    setAdminProfilePhone(phoneNumbers[sanitizeEmail(matched)] || '');
+    setAdminProfileName(nicknames[sanitizeEmail(matched)] || '');
+    setAdminTab('players');
+  };
 
   // Roster management: works even for members who haven't logged in yet (placeholder docs)
   const findRealPlayerByEmail = (email) => leaders.find(l => !String(l.userId).startsWith('guest_') && (l.email || '').toLowerCase() === email.toLowerCase());
@@ -1433,12 +1729,57 @@ function App() {
   const mnfActualTotal = getMnfActualTotal();
   const mnfLocked = games.length > 0 && isGameLocked(getMnfGame());
 
+  // 🔔 Derived missing-pick & reminder state
+  const unlockedGames = getUnlockedGames();
+  const nextUnlockedGame = unlockedGames[0] || null;
+  const nextGameComp = nextUnlockedGame?.competitions?.[0]?.competitors || [];
+  const nextAwayAbbr = nextGameComp.find(c => c.homeAway === 'away')?.team?.abbreviation || '';
+  const nextHomeAbbr = nextGameComp.find(c => c.homeAway === 'home')?.team?.abbreviation || '';
+  const msUntilNextKickoff = nextUnlockedGame?.date ? new Date(nextUnlockedGame.date).getTime() - nowTick : null;
+  const isActiveWeek = !liveNflWeek || currentWeek === liveNflWeek;
+  const myPlayer = user ? leaders.find(l => l.userId === user.uid) : null;
+  const mySurvivorState = myPlayer ? getSurvivorState(myPlayer) : { joined: false, alive: false, currentPick: null };
+  const myMissingWeekly = isActiveWeek && games.length > 0 && unlockedGames.length > 0 && !hasSubmitted;
+  const myMissingSurvivor = isActiveWeek && games.length > 0 && unlockedGames.length > 0 && mySurvivorState.joined && mySurvivorState.alive && !mySurvivorState.currentPick;
+  const missingUrgency = msUntilNextKickoff !== null && msUntilNextKickoff <= 3 * 3600_000
+    ? 'urgent'
+    : msUntilNextKickoff !== null && msUntilNextKickoff <= 24 * 3600_000
+      ? 'soon'
+      : 'open';
+  const myDraftCount = !hasSubmitted ? Object.keys(picks).filter(id => unlockedGames.some(g => g.id === id)).length : 0;
+  const hasAnyConfirmed = leaders.some(l => l.confirmed === true);
+  const adminRosterPool = (hasAnyConfirmed && nudgeScope === 'confirmed') ? leaders.filter(l => l.confirmed === true) : leaders;
+  const adminMissingEntries = adminRosterPool.map(p => {
+    const missingWeekly = !p[`week${currentWeek}`] || Object.keys(p[`week${currentWeek}`]).length === 0;
+    const sv = getSurvivorState(p);
+    const missingSurvivor = sv.joined && sv.alive && !sv.currentPick;
+    return { player: p, missingWeekly, missingSurvivor };
+  }).filter(x => x.missingWeekly || x.missingSurvivor);
+  const adminMissingCount = unlockedGames.length > 0 ? adminMissingEntries.length : 0;
+  const showIosPrompt = isIosDevice() && !isStandalonePwa();
+  const nextWhenShort = nextUnlockedGame?.date
+    ? new Date(nextUnlockedGame.date).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })
+    : '';
+  const showBannerWeekly = myMissingWeekly && view !== 'picks';
+  const showBannerSurvivor = myMissingSurvivor && view !== 'survivor';
+  const showReminderBanner = view !== 'kickoff' && (showBannerWeekly || showBannerSurvivor);
+
   return (
     <div style={{ minHeight: '100vh', paddingBottom: '110px' }}>
       <header className="topbar">
         <div className="logo">🏈 <span>Pick 'Em <em>Pro</em></span><span className="season-chip">{SEASON} Season</span></div>
         {user && allowed && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <button
+              className={`bell-btn ${pushSubscribed ? 'on' : pushConfigured ? 'prompt' : ''}`}
+              onClick={() => { setPushFeedback(null); setPushModalOpen(true); }}
+              title={pushSubscribed ? 'Kickoff reminders enabled' : 'Set up kickoff reminders'}
+              aria-label="Kickoff reminders"
+            >
+              <span>{pushSubscribed ? '🔔 On' : '🔔'}</span>
+              {pushSubscribed && <span className="bell-dot bell-dot-green" />}
+              {!pushSubscribed && (pushConfigured || showIosPrompt) && <span className="bell-dot bell-dot-gold" />}
+            </button>
             <Avatar src={user.photoURL} name={user.displayName} size={34} />
             <button className="btn btn-danger" style={{ padding: '6px 14px', fontSize: '12px' }} onClick={handleLogout}>Logout</button>
           </div>
@@ -1457,11 +1798,22 @@ function App() {
           <nav className="tabs">
             {new Date() < SEASON_KICKOFF && <button className={`tab ${view === 'kickoff' ? 'active' : ''}`} onClick={() => setView('kickoff')}>🚀 Kickoff</button>}
             <button className={`tab ${view === 'dashboard' ? 'active' : ''}`} onClick={() => setView('dashboard')}>Dashboard</button>
-            <button className={`tab ${view === 'picks' ? 'active' : ''}`} onClick={() => setView('picks')}>{hasSubmitted ? "✅ My Picks" : "Make Picks"}</button>
+            <button className={`tab ${view === 'picks' ? 'active' : ''}`} onClick={() => setView('picks')}>
+              {hasSubmitted ? "✅ My Picks" : "Make Picks"}
+              {myMissingWeekly && <span className={`tab-dot ${missingUrgency === 'urgent' ? 'tab-dot-red' : 'tab-dot-gold'}`} />}
+            </button>
             <button className={`tab ${view === 'matrix' ? 'active' : ''}`} onClick={() => setView('matrix')}>All Picks</button>
-            <button className={`tab ${view === 'survivor' ? 'active' : ''}`} onClick={() => setView('survivor')}>🛡️ Survivor</button>
+            <button className={`tab ${view === 'survivor' ? 'active' : ''}`} onClick={() => setView('survivor')}>
+              🛡️ Survivor
+              {myMissingSurvivor && <span className={`tab-dot ${missingUrgency === 'urgent' ? 'tab-dot-red' : 'tab-dot-gold'}`} />}
+            </button>
             <button className={`tab ${view === 'winners' ? 'active' : ''}`} onClick={() => setView('winners')}>Winners</button>
-            {isAdmin && <button className={`tab admin ${view === 'admin' ? 'active' : ''}`} onClick={() => setView('admin')}>👑 Admin</button>}
+            {isAdmin && (
+              <button className={`tab admin ${view === 'admin' ? 'active' : ''}`} onClick={() => setView('admin')}>
+                👑 Admin
+                {adminMissingCount > 0 && <span className="tab-count">{adminMissingCount}</span>}
+              </button>
+            )}
           </nav>
           <div style={{ textAlign: 'center', margin: '14px 0 22px 0' }}>
             <select className="select" value={currentWeek} onChange={(e) => setCurrentWeek(Number(e.target.value))}>
@@ -1474,6 +1826,44 @@ function App() {
               <div className="glass" style={{ padding: '12px 16px', marginBottom: '18px', borderColor: 'rgba(255,92,108,0.45)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
                 <span style={{ fontSize: '13px', color: 'var(--red)' }}>⚠️ {gamesError || picksError}</span>
                 <button className="btn btn-ghost" style={{ padding: '6px 14px', fontSize: '12px' }} onClick={() => setReloadTick(t => t + 1)}>↻ Retry</button>
+              </div>
+            )}
+
+            {showReminderBanner && (
+              <div className={`reminder-banner ${missingUrgency === 'urgent' ? 'urgent' : missingUrgency === 'soon' ? 'soon' : showBannerSurvivor && !showBannerWeekly ? 'survivor' : ''}`}>
+                <div className="reminder-banner-main">
+                  <div className="reminder-banner-top">
+                    <span className={`pill ${missingUrgency === 'urgent' ? 'pill-red' : missingUrgency === 'soon' ? 'pill-gold' : 'pill-green'}`}>
+                      {missingUrgency === 'urgent' ? '🚨 LOCKING SOON' : missingUrgency === 'soon' ? '⏰ PICKS DUE' : `🏈 WEEK ${currentWeek} OPEN`}
+                    </span>
+                    <span className="reminder-banner-title">
+                      {showBannerWeekly && showBannerSurvivor
+                        ? `Your Week ${currentWeek} & Survivor picks aren't in`
+                        : showBannerSurvivor
+                          ? `Your Week ${currentWeek} Survivor pick isn't in`
+                          : `Your Week ${currentWeek} picks aren't in yet`}
+                    </span>
+                  </div>
+                  <div className="reminder-banner-sub">
+                    {nextUnlockedGame && nextAwayAbbr && nextHomeAbbr && (
+                      <>Next kickoff: <b style={{ color: 'var(--text)' }}>{nextAwayAbbr} @ {nextHomeAbbr}</b>{msUntilNextKickoff !== null ? ` · in ${formatCountdown(msUntilNextKickoff)}` : ''}</>
+                    )}
+                    {showBannerWeekly && myDraftCount > 0 && (
+                      <> · <span style={{ color: 'var(--gold)' }}>{myDraftCount}/{unlockedGames.length} picked — don't forget to submit!</span></>
+                    )}
+                    {showBannerSurvivor && !showBannerWeekly && (
+                      <> · Miss a week and you're eliminated from Survivor</>
+                    )}
+                  </div>
+                </div>
+                <div className="reminder-banner-actions">
+                  {showBannerWeekly && (
+                    <button className="btn btn-green" style={{ padding: '8px 15px', fontSize: '12px' }} onClick={() => setView('picks')}>Make Picks →</button>
+                  )}
+                  {showBannerSurvivor && (
+                    <button className="btn btn-gold" style={{ padding: '8px 15px', fontSize: '12px' }} onClick={() => setView('survivor')}>Pick Survivor →</button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -1592,6 +1982,25 @@ function App() {
                   <div className="glass" style={{ padding: '14px 18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                     <span style={{ fontSize: '14px' }}>⏳ The {SEASON} season kicks off Sept 9 — you're not on the roster yet. Ping the commissioner!</span>
                     <button className="btn btn-green" style={{ padding: '8px 16px', fontSize: '13px' }} onClick={() => setView('kickoff')}>🚀 View Kickoff</button>
+                  </div>
+                )}
+                {!pushSubscribed && !pushBannerDismissed && (pushConfigured || showIosPrompt) && (
+                  <div className="glass push-setup-strip">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flex: '1 1 240px' }}>
+                      <span style={{ fontSize: '20px' }}>🔔</span>
+                      <div style={{ fontSize: '13px', lineHeight: 1.45 }}>
+                        <b>Get phone alerts before kickoff</b>
+                        <div style={{ fontSize: '11px', color: 'var(--muted)' }}>
+                          {showIosPrompt ? 'iPhone/iPad: Add to Home Screen once to turn on lock-screen reminders.' : 'Automatic reminders if your picks or Survivor pick aren\'t in before TNF & Sunday.'}
+                        </div>
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <button className="btn btn-green" style={{ padding: '7px 14px', fontSize: '12px' }} onClick={() => { setPushFeedback(null); setPushModalOpen(true); }}>
+                        {showIosPrompt ? 'How to enable' : 'Enable'}
+                      </button>
+                      <button className="btn btn-ghost" style={{ padding: '6px 10px', fontSize: '12px' }} onClick={dismissPushBanner} aria-label="Dismiss reminder prompt">✕</button>
+                    </div>
                   </div>
                 )}
                 <div>
@@ -2086,6 +2495,179 @@ function App() {
                           <div>🚀 <b>Confirmed for {SEASON}:</b> {confirmedPlayers.length ? `${confirmedPlayers.length} — ${confirmedPlayers.map(getDisplayName).join(', ')}` : 'Nobody yet'}</div>
                         </div>
                       </div>
+
+                      {/* 📣 Missing Picks & Nudge Center */}
+                      {(() => {
+                        const subByUid = new Set(adminPushInfo.subscribers.map(s => s.uid));
+                        const subByEmail = new Set(adminPushInfo.subscribers.map(s => String(s.email || '').toLowerCase().trim()));
+                        const hasPush = (p) => subByUid.has(p.userId) || (!!p.email && subByEmail.has(String(p.email).toLowerCase().trim()));
+                        const kickoffPhrase = nextWhenShort ? ` before ${nextWhenShort}` : ' before kickoff';
+                        const toneDefaults = {
+                          standard: `🏈 Week ${currentWeek} picks reminder! Get your picks in${kickoffPhrase}: ${APP_URL}/?tab=picks`,
+                          urgent: `🚨 FINAL CALL! Week ${currentWeek} locks soon${kickoffPhrase}. Submit right now so you don't miss out: ${APP_URL}/?tab=picks`,
+                          roast: `😂 Clock is ticking, slackers — Week ${currentWeek} picks aren't in yet! Quit stalling and lock them in${kickoffPhrase}: ${APP_URL}/?tab=picks`,
+                          survivor: `🛡️ Survivor Alert! Your Week ${currentWeek} Survivor pick isn't in yet — miss a week and you're eliminated: ${APP_URL}/?tab=survivor`,
+                        };
+                        const draftKey = `${currentWeek}:${nudgeTone}`;
+                        const activeMsg = nudgeDraft.key === draftKey ? nudgeDraft.text : toneDefaults[nudgeTone];
+                        const entries = adminMissingEntries.map(({ player, missingWeekly, missingSurvivor }) => ({
+                          player,
+                          name: getDisplayName(player),
+                          email: player.email || '',
+                          uid: player.userId,
+                          phone: getPlayerPhone(player.email),
+                          pushReady: hasPush(player),
+                          missingWeekly,
+                          missingSurvivor,
+                        }));
+                        const bulkPhones = entries.map(e => e.phone).filter(Boolean);
+                        const bulkSmsHref = buildSmsHref(bulkPhones, activeMsg);
+                        const pushTargets = entries.filter(e => e.pushReady);
+                        const shameNames = entries.map(e => e.name).join(', ');
+                        const shameText = entries.length
+                          ? `Still missing Week ${currentWeek} picks: ${shameNames}\n\n${activeMsg}`
+                          : activeMsg;
+                        const toTargets = (list) => list.map(e => ({
+                          uid: e.uid, email: e.email, name: e.name,
+                          missingWeekly: e.missingWeekly, missingSurvivor: e.missingSurvivor,
+                        }));
+                        return (
+                          <div className="glass nudge-card">
+                            <div className="nudge-header">
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                <h3 style={{ margin: 0, fontSize: '15px', color: 'var(--gold)' }}>📣 Missing Picks &amp; Nudge Center</h3>
+                                <span className={`pill ${entries.length ? 'pill-red' : 'pill-green'}`}>
+                                  {entries.length ? `${entries.length} MISSING` : 'ALL IN 🎉'}
+                                </span>
+                              </div>
+                              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                                <span className={`pill ${pushConfigured ? 'pill-green' : 'pill-gold'}`}>
+                                  {pushConfigured ? `🔔 PUSH: ${adminPushInfo.subscribers.length} ON` : '⚙️ NEEDS VAPID KEYS'}
+                                </span>
+                                <span className={`pill ${adminPushInfo.cronReady ? 'pill-green' : 'pill-gold'}`}>
+                                  {adminPushInfo.cronReady ? '⏰ AUTO: TNF & SUN' : '⚙️ CRON NEEDS KEYS'}
+                                </span>
+                              </div>
+                            </div>
+
+                            {hasAnyConfirmed && (
+                              <div className="nudge-presets">
+                                <span style={{ fontSize: '11px', color: 'var(--muted)', fontWeight: 700 }}>Target:</span>
+                                <button className={`nudge-chip ${nudgeScope === 'confirmed' ? 'active' : ''}`} onClick={() => setNudgeScope('confirmed')}>Confirmed ({leaders.filter(l => l.confirmed === true).length})</button>
+                                <button className={`nudge-chip ${nudgeScope === 'all' ? 'active' : ''}`} onClick={() => setNudgeScope('all')}>All ({leaders.length})</button>
+                              </div>
+                            )}
+
+                            <div className="nudge-presets">
+                              <span style={{ fontSize: '11px', color: 'var(--muted)', fontWeight: 700 }}>Tone:</span>
+                              {[['standard', '🏈 Standard'], ['urgent', '🚨 Final Call'], ['roast', '🔥 Trash Talk'], ['survivor', '🛡️ Survivor']].map(([k, label]) => (
+                                <button key={k} className={`nudge-chip ${nudgeTone === k ? 'active' : ''}`} onClick={() => { setNudgeTone(k); setNudgeDraft({ key: `${currentWeek}:${k}`, text: toneDefaults[k] }); }}>
+                                  {label}
+                                </button>
+                              ))}
+                            </div>
+
+                            <textarea
+                              className="nudge-textarea"
+                              value={activeMsg}
+                              onChange={(e) => setNudgeDraft({ key: draftKey, text: e.target.value })}
+                              aria-label="Reminder message"
+                            />
+
+                            <div className="nudge-actions">
+                              {bulkSmsHref ? (
+                                <a className="btn btn-green" style={{ textDecoration: 'none', fontSize: '12px', padding: '9px 14px' }} href={bulkSmsHref}>
+                                  📱 Text All Missing ({bulkPhones.length})
+                                </a>
+                              ) : (
+                                <button className="btn btn-ghost" style={{ fontSize: '12px', padding: '9px 14px' }} disabled>
+                                  📱 Text All Missing (0 phones)
+                                </button>
+                              )}
+                              <button
+                                className="btn btn-gold"
+                                style={{ fontSize: '12px', padding: '9px 14px' }}
+                                disabled={!pushConfigured || !pushTargets.length || nudgeBusy}
+                                onClick={() => sendAdminPushRemind(toTargets(pushTargets), activeMsg)}
+                              >
+                                {nudgeBusy ? '⏳ Sending…' : `🔔 Push Missing (${pushTargets.length})`}
+                              </button>
+                              <button className="btn btn-ghost" style={{ fontSize: '12px', padding: '9px 14px' }} onClick={() => copyNudgeText(shameText)}>
+                                {nudgeCopied ? '✅ Copied!' : '📋 Copy Shame List'}
+                              </button>
+                            </div>
+
+                            {nudgeResult && (
+                              <div style={{ fontSize: '12px', color: nudgeResult.ok ? 'var(--accent)' : 'var(--red)', fontWeight: 600 }}>
+                                {nudgeResult.msg}
+                              </div>
+                            )}
+
+                            {entries.length > 0 ? (
+                              <div className="nudge-list">
+                                {entries.map(e => {
+                                  const singleHref = buildSmsHref([e.phone], `Hey ${e.name.split(' ')[0]} — ${activeMsg}`);
+                                  return (
+                                    <div key={e.uid} className="nudge-row">
+                                      <div className="nudge-row-info">
+                                        <Avatar src={e.player.photo} name={e.name} size={30} />
+                                        <div>
+                                          <div style={{ fontWeight: 700, fontSize: '13px' }}>{e.name}</div>
+                                          <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap', marginTop: '3px' }}>
+                                            {e.missingWeekly && <span className="pill pill-red" style={{ fontSize: '9px', padding: '2px 7px' }}>WEEKLY</span>}
+                                            {e.missingSurvivor && <span className="pill pill-gold" style={{ fontSize: '9px', padding: '2px 7px' }}>SURVIVOR</span>}
+                                            <span className={`pill ${e.pushReady ? 'pill-green' : ''}`} style={{ fontSize: '9px', padding: '2px 7px', color: e.pushReady ? undefined : 'var(--muted)', border: e.pushReady ? undefined : '1px solid var(--card-border)' }}>
+                                              {e.pushReady ? '🔔 PUSH' : '🔕 NO PUSH'}
+                                            </span>
+                                          </div>
+                                        </div>
+                                      </div>
+                                      <div className="nudge-row-actions">
+                                        {singleHref ? (
+                                          <a className="btn btn-green" style={{ textDecoration: 'none', padding: '5px 10px', fontSize: '11px' }} href={singleHref}>📱 Text</a>
+                                        ) : e.email ? (
+                                          <button className="btn btn-ghost" style={{ padding: '5px 10px', fontSize: '11px' }} onClick={() => openEditPhoneFor(e.email)}>＋ Add phone</button>
+                                        ) : null}
+                                        {e.pushReady && pushConfigured && (
+                                          <button className="btn btn-gold" style={{ padding: '5px 10px', fontSize: '11px' }} disabled={nudgeBusy} onClick={() => sendAdminPushRemind(toTargets([e]), activeMsg)}>🔔 Push</button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <div style={{ fontSize: '13px', color: 'var(--accent)', paddingTop: '4px' }}>Everyone in this list has their Week {currentWeek} picks in!</div>
+                            )}
+
+                            {!pushConfigured && (
+                              <details className="nudge-setup">
+                                <summary style={{ cursor: 'pointer', fontWeight: 700, color: 'var(--gold)' }}>⚙️ Activate phone push alerts (2-minute one-time setup)</summary>
+                                <ol style={{ margin: '8px 0 0 0', paddingLeft: '18px' }}>
+                                  <li>Run <code>npx web-push generate-vapid-keys</code> in your terminal to generate your free key pair.</li>
+                                  <li>In Netlify → Site configuration → Environment variables, add <code>VAPID_PUBLIC_KEY</code> and <code>VAPID_PRIVATE_KEY</code> (optional: <code>VAPID_SUBJECT</code> like <code>mailto:you@gmail.com</code>), then redeploy.</li>
+                                </ol>
+                                <div style={{ marginTop: '6px' }}>Note: 1-tap <b>Text</b>, <b>Copy Shame List</b>, and all in-app banners work right now with zero setup. Automated TNF/Sunday pushes also use <code>FIREBASE_SERVICE_ACCOUNT</code> (same key as cloud backups).</div>
+                              </details>
+                            )}
+
+                            {adminPushInfo.recentLog.length > 0 && (
+                              <div style={{ borderTop: '1px solid var(--card-border)', paddingTop: '10px' }}>
+                                <div className="section-label" style={{ margin: '0 0 6px 0', fontSize: '11px' }}>Recent Push Log</div>
+                                {adminPushInfo.recentLog.slice(0, 5).map((entry, idx) => (
+                                  <div key={`${entry.at}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', fontSize: '11px', color: 'var(--muted)', padding: '3px 0', flexWrap: 'wrap' }}>
+                                    <span>
+                                      {new Date(entry.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                                      {' · '}W{entry.week} · <b style={{ color: 'var(--text)' }}>{entry.trigger}</b>
+                                    </span>
+                                    <span>{entry.reachedCount}/{entry.targetCount} reached ({entry.sent} sent)</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                       {declaredWinner && !databaseWinners[currentWeek] && (
                         <button className="btn btn-gold" style={{ padding: '14px' }} onClick={finalizeWeekWinner}>🏆 Finalize Week {currentWeek} Winner: {getDisplayName(declaredWinner)}</button>
                       )}
@@ -2377,6 +2959,87 @@ function App() {
           </div>
         </div>
       )}
+
+      {/* 🔔 PUSH REMINDERS MODAL */}
+      {pushModalOpen && (() => {
+        const notifPermission = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+        const pushSupported = typeof navigator !== 'undefined' && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+        return (
+          <div className="push-modal-backdrop" onClick={() => setPushModalOpen(false)}>
+            <div className="glass push-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Kickoff Reminders">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+                <h3 style={{ margin: 0, fontSize: '18px' }}>🔔 Kickoff Reminders</h3>
+                <button className="btn btn-ghost" style={{ padding: '5px 10px', fontSize: '12px' }} onClick={() => setPushModalOpen(false)} aria-label="Close">✕</button>
+              </div>
+              <p style={{ margin: '0 0 14px 0', fontSize: '13px', color: 'var(--muted)', lineHeight: 1.55 }}>
+                Get a free lock-screen ping before <b style={{ color: 'var(--text)' }}>Thursday Night</b> and <b style={{ color: 'var(--text)' }}>Sunday morning</b> kickoffs — only when your weekly or Survivor pick isn't in yet.
+              </p>
+
+              {pushSubscribed && (
+                <div style={{ marginBottom: '14px', padding: '10px 12px', borderRadius: '12px', background: 'var(--accent-dim)', border: '1px solid rgba(0,229,137,0.35)', fontSize: '13px', color: 'var(--accent)', fontWeight: 700 }}>
+                  ✅ Reminders active on {pushDeviceCount} device{pushDeviceCount === 1 ? '' : 's'}
+                </div>
+              )}
+
+              {showIosPrompt ? (
+                <div>
+                  <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--gold)' }}>📱 Quick 1-time iPhone / iPad setup</div>
+                  <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '4px', lineHeight: 1.5 }}>
+                    Apple only delivers web push alerts to apps saved on your Home Screen:
+                  </div>
+                  <ol className="ios-steps">
+                    <li>Tap the <b>Share</b> button (<span style={{ color: 'var(--accent)' }}>□↑</span>) in Safari.</li>
+                    <li>Scroll down and tap <b>Add to Home Screen</b>, then <b>Add</b>.</li>
+                    <li>Open <b>Pick 'Em Pro</b> from your new Home Screen icon, tap <b>🔔</b>, and tap <b>Enable</b>.</li>
+                  </ol>
+                </div>
+              ) : !pushConfigured && !PREVIEW ? (
+                <div className="nudge-setup">
+                  <b style={{ color: 'var(--gold)' }}>Push alerts aren't switched on yet.</b><br />
+                  The commissioner needs to add <code>VAPID_PUBLIC_KEY</code> and <code>VAPID_PRIVATE_KEY</code> in Netlify (see Admin → Overview → Nudge Center). You'll still see live countdown banners inside the app!
+                </div>
+              ) : !pushSupported && !PREVIEW ? (
+                <div className="nudge-setup">
+                  This browser doesn't support Web Push alerts. Try opening Pick 'Em Pro in Chrome, Edge, or Safari (via Home Screen on iPhone/iPad).
+                </div>
+              ) : notifPermission === 'denied' && !PREVIEW ? (
+                <div className="nudge-setup">
+                  <b style={{ color: 'var(--red)' }}>Notifications are blocked</b> in your browser or phone settings. Open Site Settings / Notifications for <b>pickempro.netlify.app</b>, switch it to Allow, then reload and tap Enable.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                  {!pushSubscribed ? (
+                    <button className="btn btn-green" style={{ width: '100%', padding: '13px', fontSize: '14px' }} disabled={pushBusy} onClick={enablePushReminders}>
+                      {pushBusy ? '⏳ Turning on…' : '🔔 Enable Kickoff Reminders'}
+                    </button>
+                  ) : (
+                    <>
+                      <button className="btn btn-green" style={{ width: '100%', padding: '12px', fontSize: '13px' }} disabled={pushBusy} onClick={sendTestPush}>
+                        {pushBusy ? '⏳ Sending…' : '📲 Send Test Alert'}
+                      </button>
+                      <button className="btn btn-ghost" style={{ width: '100%', padding: '10px', fontSize: '12px' }} disabled={pushBusy} onClick={enablePushReminders}>
+                        ↻ Re-sync This Device
+                      </button>
+                      <button className="btn btn-danger" style={{ width: '100%', padding: '10px', fontSize: '12px' }} disabled={pushBusy} onClick={disablePushReminders}>
+                        Turn Off Reminders
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {pushFeedback && (
+                <div style={{ marginTop: '12px', fontSize: '12px', lineHeight: 1.5, color: pushFeedback.ok ? 'var(--accent)' : 'var(--red)', fontWeight: 600 }}>
+                  {pushFeedback.msg}
+                </div>
+              )}
+              <div style={{ marginTop: '14px', fontSize: '11px', color: 'var(--muted)', lineHeight: 1.55 }}>
+                Schedule: ~2h before Thursday/early opener · Sunday morning (~10–11 AM ET) · Sunday last call (~12 PM ET). Zero spam — we skip you once your picks are in.
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 🟢 NEWS TICKER */}
       <div className="ticker">

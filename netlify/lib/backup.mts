@@ -141,7 +141,7 @@ export function fromFirestoreFields(fields: Record<string, FirestoreValue>): Rec
   return out;
 }
 
-async function fetchDoc(path: string, accessToken: string): Promise<Record<string, unknown>> {
+export async function fetchDoc(path: string, accessToken: string): Promise<Record<string, unknown>> {
   const res = await fetch(`${FIRESTORE_BASE}/${path}`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
@@ -151,7 +151,7 @@ async function fetchDoc(path: string, accessToken: string): Promise<Record<strin
   return fromFirestoreFields(doc.fields || {});
 }
 
-async function fetchCollection(col: string, accessToken: string): Promise<Record<string, Record<string, unknown>>> {
+export async function fetchCollection(col: string, accessToken: string): Promise<Record<string, Record<string, unknown>>> {
   const out: Record<string, Record<string, unknown>> = {};
   let pageToken = "";
   do {
