@@ -19,8 +19,16 @@ sign-in + Firestore), live scores/odds/news from ESPN's public API.
   each week, each team usable once per season. Lose or miss a week and you're out;
   last player standing takes the survivor pot (split if multiple survive week 18).
   Picks can be switched until the chosen team's game kicks off, and reveal at kickoff.
+- **Kickoff reminders**: players see live countdown banners and tab badges when weekly
+  or Survivor picks aren't in, and can tap **🔔** to turn on free Web Push alerts (on
+  iPhone/iPad, first use Safari *Share → Add to Home Screen*). Automated reminders run
+  before Thursday/early openers and Sunday kickoffs once `VAPID_PUBLIC_KEY`,
+  `VAPID_PRIVATE_KEY` (generated with `npx web-push generate-vapid-keys`), and
+  `FIREBASE_SERVICE_ACCOUNT` are set in Netlify. Optional `VAPID_SUBJECT` defaults to a
+  founder `mailto:` address.
 - **Admins** manage the guest list, enter picks on behalf of players, track weekly +
-  survivor payments, and reveal all picks manually if needed.
+  survivor payments, nudge missing players (1-tap group/individual SMS, push, or copy
+  list from **Admin → Overview**), and reveal all picks manually if needed.
 
 ## Security model (important!)
 

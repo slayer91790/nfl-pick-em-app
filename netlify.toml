@@ -1,0 +1,6 @@
+"$schema" = "https://open-api.netlify.com/netlify.schema.json"
+
+[build.environment]
+  # Firebase web API keys are public by design (access control lives in firestore.rules).
+  # Safelist this key so Netlify Smart Secret Scanning does not fail deploys.
+  SECRETS_SCAN_SMART_DETECTION_OMIT_VALUES = "AIzaSyBBGnrgsHTTTmuCbkZeZZ7FPlkuRP3JGfI"

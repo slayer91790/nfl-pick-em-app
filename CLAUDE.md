@@ -14,20 +14,24 @@ admin). Read this first; `README.md` has the player-facing rules and setup steps
   Say so whenever you change that file.
 - Netlify env var `ANTHROPIC_API_KEY` powers The Booth (see below).
 - Netlify env var `FIREBASE_SERVICE_ACCOUNT` (Firebase service account JSON, raw or base64)
-  powers unattended Sunday/Tuesday scheduled cloud backups to Netlify Blobs.
+  powers unattended Sunday/Tuesday scheduled cloud backups and scheduled pick reminders.
+- Netlify env vars `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` (optional `VAPID_SUBJECT`,
+  defaults to founder `mailto:`) power Web Push kickoff reminders via `web-push`.
 
 ## Stack & files
 
 React 19 + Vite 7 SPA, Firebase (Google sign-in + Firestore), ESPN's public API for
-games/scores/odds/news, four Netlify Functions. No test suite — verify with
+games/scores/odds/news, six Netlify Functions. No test suite — verify with
 `npm run lint` and `npm run build` (run `npm ci` first in a fresh checkout).
 
 | File | What's in it |
 |---|---|
-| `src/App.jsx` (~2,290 lines) | Essentially the whole app: state, data loading, scoring, all views, admin actions. Numbered `// --- N.` comments mark the effects; `// --- HELPERS ---`, `// --- ACTIONS ---`, `// --- ADMIN ACTIONS ---`, `// --- RENDER HELPERS ---` mark sections. |
+| `src/App.jsx` (~3,050 lines) | Essentially the whole app: state, data loading, scoring, all views, reminder banners/modal, admin nudge center. Numbered `// --- N.` comments mark the effects; `// --- HELPERS ---`, `// --- ACTIONS ---`, `// --- ADMIN ACTIONS ---`, `// --- RENDER HELPERS ---` mark sections. |
 | `src/recap.js` | Pure functions (no React/Firebase): broadcast-slot labels (TNF/Sun AM/…), the "How to Win" week breakdown (enumerates every remaining outcome, ≤12 open games), tiebreaker range text. |
 | `src/firebase.js` | Firebase config (public by design) + Google sign-in (popup on desktop, redirect on mobile). `authDomain` is the Netlify domain. |
 | `public/_redirects` | Proxies `/__/auth/*` to Firebase (same-origin mobile login) and `/api/espn/*` to ESPN (avoids browser tracker/adblocker blocks). |
+| `public/manifest.webmanifest`, `public/icon-*.png`, `public/apple-touch-icon.png` | PWA manifest and "Stadium Glow" Home Screen icons (enables iOS Web Push when installed to Home Screen). |
+| `public/sw.js` | Push-only service worker (no `fetch` handler, so auth/API calls are never intercepted); opens/focuses `?tab=` on notification tap. |
 | `firestore.rules` | The real security. Members-only reads, players write only their own doc, payment flags admin-only, Survivor picks lock at kickoff server-side. |
 | `netlify/functions/booth.mts` | `POST /api/booth` — returns the cached roast or kicks off the writer. |
 | `netlify/functions/booth-background.mts` | Background function that calls Claude to write the roast and saves it to Netlify Blobs. |
@@ -35,6 +39,9 @@ games/scores/odds/news, four Netlify Functions. No test suite — verify with
 | `netlify/functions/backup-scheduled.mts` | Scheduled function (`30 21 * * 0,2` — Sun & Tue) that exports Firestore to Netlify Blobs. |
 | `netlify/functions/backups.mts` | `GET/POST /api/backups` — admin-only cloud snapshot list, download, and manual/finalize save. |
 | `netlify/lib/backup.mts` | Shared backup code: Web Crypto Google OAuth JWT, Firestore REST exporter, Timestamp serializer, 40-snapshot retention. |
+| `netlify/functions/push.mts` | `GET/POST /api/push` — player push opt-in/unsubscribe/test alert + admin manual push reminders & status/log. |
+| `netlify/functions/remind-scheduled.mts` | Scheduled function (`0 * * * 0,3,4,5,6`) that sends opener, Sunday morning, and last-call push alerts + admin summary. |
+| `netlify/lib/push.mts` | Shared Web Push helpers: VAPID config, Firebase token lookup, Blobs subscription/log/dedupe store, `computeReminderWindow()`, Survivor-aware missing-pick scanner. |
 | `public/*.mp3`, `introclip.mp4` | Sound effects and the season intro video. |
 
 ## Season config (top of `src/App.jsx`)
